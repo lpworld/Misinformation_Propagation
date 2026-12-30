@@ -1,14 +1,3 @@
-# Phase 4 — Stage 2 hypothesis test (label-aware).
-#
-# Runs the simulator under all three pre-specified scoring regimes with
-# label-stratified seeds, computes the cascade-size / audience-reach /
-# time-to-peak gaps between low- and high-credibility content, and the
-# cross-regime contrasts.
-#
-# Calibration parameters are inherited from the Phase 3 zero-inflated
-# Negative-Binomial calibration (additive regime), per the
-# pre-registration in paper/phase4_preregistration.md.
-
 random_seed: 1337
 
 data:
@@ -23,9 +12,9 @@ ranker:
 
 simulation:
   n_users: 50000
-  n_per_label: 2500          # → 5000 cascades per replicate (2500 low + 2500 high)
-  n_replicates: 100          # 3 regimes × 100 replicates = 300 simulator runs
-  bootstrap_iterations: 1000 # cascade-level bootstrap (methodology amendment 2026-04-26)
+  n_per_label: 2500
+  n_replicates: 100
+  bootstrap_iterations: 1000
   n_time_bins: 24
   decay_tau_hours: 6.0
   exposure_min: 0.0
@@ -42,5 +31,5 @@ scoring:
 
 artifacts:
   out_dir: data/processed/phase4
-  report_path: paper/phase4_report.md
-  preregistration_path: paper/phase4_preregistration.md
+  report_path: reports/phase4_report.md
+  analysis_plan_path: reports/stage2_plan.md

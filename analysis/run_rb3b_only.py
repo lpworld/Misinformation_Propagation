@@ -1,11 +1,3 @@
-"""One-off: run only the parts_1_to_5 retraining (RB3b) and merge into the
-phase5_extra report. Useful when RB1/RB2/RB3a have already been computed
-and we don't want to repeat them.
-
-Reads the existing phase5_extra_metrics.json, runs RB3b, splices the new
-result into the enlarged_training list, and rewrites the report + JSON.
-"""
-
 from __future__ import annotations
 
 import json
@@ -21,7 +13,7 @@ from analysis.run_phase5_extra import (
     write_report,
     ROOT,
 )
-from ranker.training import load_ranker  # noqa: F401 (used indirectly)
+from ranker.training import load_ranker
 from simulation.cascade import fit_diurnal_weights
 from simulation.users import sample_users
 import pandas as pd
@@ -37,7 +29,6 @@ def main() -> None:
     out_dir = ROOT / cfg["artifacts"]["out_dir"]
     report_path = ROOT / cfg["artifacts"]["report_path"]
 
-    # Rebuild the same eval state used by the original sweep.
     primary_parquet = ROOT / cfg["data"]["primary_part"]
     df = pd.read_parquet(primary_parquet)
     df = add_labels(
@@ -51,7 +42,6 @@ def main() -> None:
     seeds = _stratified_label_seeds(df, n_per_label, seed)
     diurnal = fit_diurnal_weights(df)
 
-    # Keep only the parts_1_to_5 run (parts_1_2 was already done).
     only_full_cfg = dict(cfg)
     only_full_cfg["sweeps"] = dict(cfg["sweeps"])
     only_full_cfg["sweeps"]["enlarged_training"] = {
@@ -66,11 +56,9 @@ def main() -> None:
         eval_diurnal=diurnal, cfg=only_full_cfg, seed=seed, out_dir=out_dir,
     )
 
-    # Splice into the existing metrics blob.
     metrics_path = out_dir / "phase5_extra_metrics.json"
     blob = json.loads(metrics_path.read_text(encoding="utf-8"))
     blob["results"]["enlarged_training"] = [
-        # Keep parts_1_2; replace any parts_1_to_5 entry; append new ones.
         e for e in blob["results"]["enlarged_training"]
         if e["run"] != "parts_1_to_5"
     ] + new_results
@@ -83,7 +71,7 @@ def main() -> None:
         cfg=cfg, results=blob["results"],
         timings=blob.get("timings_seconds", {}), report_path=report_path,
     )
-    logger.info("merged RB3b into phase5_extra report")
+    logger.info("merged the 5M-tweet run into phase5_extra report")
 
 
 if __name__ == "__main__":

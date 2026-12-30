@@ -1,44 +1,3 @@
-"""Mechanism process-metrics: how the score-aggregation gate acts on low- vs
-high-credibility content (paper mechanism subsection).
-
-Whereas ``run_ranker_diagnostic.py`` reports *what the ranker predicts* and the
-Stage-2 hypothesis test reports *cascade-size gaps*, this script exposes the
-*internal mechanics* of the architectural score-aggregation layer — the
-intermediate quantities that show **how** the slow-gates-fast / reflective-floor
-forms reweight content relative to the additive baseline.
-
-Operating on the cached Phase-4 per-seed predictions
-(``data/processed/phase4/ranker_predictions/diagnostic.parquet``; one row per
-seed, 2500 low + 2500 high), it:
-
-1. Rebuilds the per-head probability dict from the ``p_*`` columns and
-   recomputes scores for ALL FIVE regimes (additive, ablated, additive_retuned,
-   ratio_correction, reflective_floor) via :func:`ranker.scoring.aggregate_score`,
-   sanity-checking the recomputed additive/ablated scores against the cached
-   columns to ~1e-6.
-2. Computes per-seed mechanism quantities:
-   * **Weighted S_slow / S_fast** under the published weights.
-   * **Reflective-floor gate** ``g = sigmoid((S_slow - floor) / floor_scale)``.
-   * **Ablated multiplier** ``score_ablated / score_additive`` and
-     **reflective-floor multiplier** ``score_reflective_floor / score_additive``.
-   * **Percentile rank** of each seed under additive / ablated / reflective_floor
-     (rank over all seeds, in [0, 1]) and the **rank displacement** vs additive
-     (negative = demoted by the regime).
-3. Stratifies everything by credibility class and builds a low-vs-high
-   comparison table plus distribution quantiles (p10/p50/p90) of the gate and
-   the rank displacements.
-4. Writes a per-seed parquet (for later plotting), a summary JSON, and a
-   markdown report with the comparison table and a short interpretation.
-
-The architectural prediction: the gate demotes/suppresses low-credibility
-content *more* than high-credibility — low-cred should show a lower mean gate,
-a higher floor-suppressed fraction, and a more negative mean rank displacement.
-
-Run::
-
-    .venv/Scripts/python.exe -m analysis.run_mechanism_metrics
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -63,43 +22,31 @@ from ranker.scoring import (
 logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[1]
 
-# Fixed seed in case any future randomness is introduced (none currently).
 SEED = 1337
 
-HEADS = ("reply", "retweet", "like", "deep")
+HEADS = ("reply", "retweet", "like", "quote")
 ALL_REGIMES = (
     "additive",
-    "ablated",
-    "additive_retuned",
-    "ratio_correction",
-    "reflective_floor",
+    "multiplicative",
+    "additive_reweighted",
+    "ratio_form",
+    "reflective_threshold",
 )
-# Quantile probes for distribution summaries.
 QUANTILES = (0.10, 0.50, 0.90)
-# Tolerance for the recomputed-vs-cached score sanity check.
 SCORE_TOL = 1e-6
 
 
-# ---- helpers -------------------------------------------------------------
-
-
 def _scoring_configs() -> dict[str, ScoringConfig]:
-    """All five regimes: the three default + the two robustness forms."""
     configs = dict(make_default_configs())
     configs.update(make_robustness_configs())
     return configs
 
 
 def _percentile_rank(x: np.ndarray) -> np.ndarray:
-    """Rank of each element in [0, 1] over the whole array.
-
-    ``rank = (#elements <= x) / n`` via average-rank ordering, robust to ties.
-    """
     x = np.asarray(x, dtype=np.float64)
     n = x.size
     order = np.argsort(x, kind="mergesort")
     ranks = np.empty(n, dtype=np.float64)
-    # Average ranks for ties.
     sorted_x = x[order]
     i = 0
     avg_ranks = np.empty(n, dtype=np.float64)
@@ -107,7 +54,6 @@ def _percentile_rank(x: np.ndarray) -> np.ndarray:
         j = i
         while j + 1 < n and sorted_x[j + 1] == sorted_x[i]:
             j += 1
-        # positions i..j (0-based) share a value; average 1-based rank
         avg = (i + j) / 2.0 + 1.0
         avg_ranks[i : j + 1] = avg
         i = j + 1
@@ -139,14 +85,10 @@ def _sigmoid(z: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-z))
 
 
-# ---- mechanism core ------------------------------------------------------
-
-
 def recompute_scores(
     probs: dict[str, np.ndarray],
     configs: dict[str, ScoringConfig],
 ) -> dict[str, np.ndarray]:
-    """Aggregated score under each of the five regimes."""
     return {regime: aggregate_score(probs, cfg) for regime, cfg in configs.items()}
 
 
@@ -155,15 +97,10 @@ def sanity_check_scores(
     cached: pd.DataFrame,
     tol: float = SCORE_TOL,
 ) -> dict[str, float]:
-    """Compare recomputed additive/ablated/additive_retuned to cached columns.
-
-    Returns the max absolute deviation per checked regime; raises if any
-    exceeds ``tol``.
-    """
     checks = {
         "additive": "score_additive",
-        "ablated": "score_ablated",
-        "additive_retuned": "score_additive_retuned",
+        "multiplicative": "score_multiplicative",
+        "additive_reweighted": "score_additive_reweighted",
     }
     devs: dict[str, float] = {}
     for regime, col in checks.items():
@@ -182,45 +119,36 @@ def sanity_check_scores(
 def compute_mechanism_quantities(
     probs: dict[str, np.ndarray],
     scores: dict[str, np.ndarray],
-    floor: float,
-    floor_scale: float,
+    threshold: float,
+    threshold_scale: float,
 ) -> dict[str, np.ndarray]:
-    """Per-seed mechanism quantities (weighted aggregates, gate, multipliers, ranks)."""
     w = PUBLISHED_WEIGHTS
-    s_slow = w["reply"] * probs["reply"] + w["deep"] * probs["deep"]
-    s_fast = w["retweet"] * probs["retweet"] + w["like"] * probs["like"]
+    s_reflective = w["reply"] * probs["reply"] + w["quote"] * probs["quote"]
+    s_reactive = w["retweet"] * probs["retweet"] + w["like"] * probs["like"]
 
-    # Reflective-floor gate (matches scoring.py reflective_floor regime).
-    gate = _sigmoid((s_slow - floor) / max(floor_scale, 1e-6))
+    gate = _sigmoid((s_reflective - threshold) / max(threshold_scale, 1e-6))
 
     add = scores["additive"]
-    # Multipliers relative to the additive baseline. Additive scores are
-    # strictly positive here (weighted sums of positive probabilities), so the
-    # ratio is well defined; guard with a tiny epsilon defensively.
     eps = 1e-12
-    mult_ablated = scores["ablated"] / (add + eps)
-    mult_floor = scores["reflective_floor"] / (add + eps)
+    mult_multiplicative = scores["multiplicative"] / (add + eps)
+    mult_threshold = scores["reflective_threshold"] / (add + eps)
 
-    # Percentile ranks over all seeds.
     rank_add = _percentile_rank(add)
-    rank_abl = _percentile_rank(scores["ablated"])
-    rank_floor = _percentile_rank(scores["reflective_floor"])
+    rank_abl = _percentile_rank(scores["multiplicative"])
+    rank_threshold = _percentile_rank(scores["reflective_threshold"])
 
     return {
-        "s_slow_weighted": s_slow,
-        "s_fast_weighted": s_fast,
+        "s_reflective_weighted": s_reflective,
+        "s_reactive_weighted": s_reactive,
         "gate": gate,
-        "mult_ablated": mult_ablated,
-        "mult_reflective_floor": mult_floor,
+        "mult_multiplicative": mult_multiplicative,
+        "mult_reflective_threshold": mult_threshold,
         "rank_additive": rank_add,
-        "rank_ablated": rank_abl,
-        "rank_reflective_floor": rank_floor,
-        "disp_ablated": rank_abl - rank_add,
-        "disp_reflective_floor": rank_floor - rank_add,
+        "rank_multiplicative": rank_abl,
+        "rank_reflective_threshold": rank_threshold,
+        "disp_multiplicative": rank_abl - rank_add,
+        "disp_reflective_threshold": rank_threshold - rank_add,
     }
-
-
-# ---- summary tabulation --------------------------------------------------
 
 
 def build_summary(
@@ -230,26 +158,22 @@ def build_summary(
     labels: np.ndarray,
     score_devs: dict[str, float],
 ) -> dict[str, Any]:
-    """JSON-serializable summary, including the low-vs-high comparison table."""
     sections: dict[str, Any] = {}
 
-    # Full per-quantity per-label distributions.
     sections["distributions"] = {
-        "s_slow_weighted": _per_label_stats(mech["s_slow_weighted"], labels),
-        "s_fast_weighted": _per_label_stats(mech["s_fast_weighted"], labels),
+        "s_reflective_weighted": _per_label_stats(mech["s_reflective_weighted"], labels),
+        "s_reactive_weighted": _per_label_stats(mech["s_reactive_weighted"], labels),
         "gate": _per_label_stats(mech["gate"], labels),
-        "mult_ablated": _per_label_stats(mech["mult_ablated"], labels),
-        "mult_reflective_floor": _per_label_stats(mech["mult_reflective_floor"], labels),
-        "disp_ablated": _per_label_stats(mech["disp_ablated"], labels),
-        "disp_reflective_floor": _per_label_stats(mech["disp_reflective_floor"], labels),
+        "mult_multiplicative": _per_label_stats(mech["mult_multiplicative"], labels),
+        "mult_reflective_threshold": _per_label_stats(mech["mult_reflective_threshold"], labels),
+        "disp_multiplicative": _per_label_stats(mech["disp_multiplicative"], labels),
+        "disp_reflective_threshold": _per_label_stats(mech["disp_reflective_threshold"], labels),
     }
 
-    # Regime score distributions for completeness.
     sections["regime_scores"] = {
         regime: _per_label_stats(arr, labels) for regime, arr in scores.items()
     }
 
-    # The headline by-class comparison table.
     def _by_class(fn) -> dict[str, float]:
         out: dict[str, float] = {}
         for label in (LOW, HIGH):
@@ -259,34 +183,32 @@ def build_summary(
 
     gate = mech["gate"]
     comparison: dict[str, dict[str, float]] = {
-        "mean_s_slow": _by_class(lambda m: np.mean(mech["s_slow_weighted"][m])),
-        "mean_s_fast": _by_class(lambda m: np.mean(mech["s_fast_weighted"][m])),
+        "mean_s_reflective": _by_class(lambda m: np.mean(mech["s_reflective_weighted"][m])),
+        "mean_s_reactive": _by_class(lambda m: np.mean(mech["s_reactive_weighted"][m])),
         "mean_gate": _by_class(lambda m: np.mean(gate[m])),
         "frac_gate_below_0.5": _by_class(lambda m: np.mean(gate[m] < 0.5)),
-        "mean_mult_ablated": _by_class(lambda m: np.mean(mech["mult_ablated"][m])),
-        "mean_mult_reflective_floor": _by_class(lambda m: np.mean(mech["mult_reflective_floor"][m])),
-        "mean_disp_ablated": _by_class(lambda m: np.mean(mech["disp_ablated"][m])),
-        "mean_disp_reflective_floor": _by_class(lambda m: np.mean(mech["disp_reflective_floor"][m])),
-        "frac_demoted_ablated": _by_class(lambda m: np.mean(mech["disp_ablated"][m] < 0)),
-        "frac_demoted_reflective_floor": _by_class(lambda m: np.mean(mech["disp_reflective_floor"][m] < 0)),
+        "mean_mult_multiplicative": _by_class(lambda m: np.mean(mech["mult_multiplicative"][m])),
+        "mean_mult_reflective_threshold": _by_class(lambda m: np.mean(mech["mult_reflective_threshold"][m])),
+        "mean_disp_multiplicative": _by_class(lambda m: np.mean(mech["disp_multiplicative"][m])),
+        "mean_disp_reflective_threshold": _by_class(lambda m: np.mean(mech["disp_reflective_threshold"][m])),
+        "frac_demoted_multiplicative": _by_class(lambda m: np.mean(mech["disp_multiplicative"][m] < 0)),
+        "frac_demoted_reflective_threshold": _by_class(lambda m: np.mean(mech["disp_reflective_threshold"][m] < 0)),
     }
-    # Add low-minus-high deltas for convenience.
     for key, blob in comparison.items():
         blob["low_minus_high"] = blob[LOW] - blob[HIGH]
     sections["comparison"] = comparison
 
-    # Verdict on the architectural direction.
     lower_gate_low = comparison["mean_gate"][LOW] < comparison["mean_gate"][HIGH]
     higher_supp_low = comparison["frac_gate_below_0.5"][LOW] > comparison["frac_gate_below_0.5"][HIGH]
-    more_neg_disp_abl = comparison["mean_disp_ablated"][LOW] < comparison["mean_disp_ablated"][HIGH]
-    more_neg_disp_floor = comparison["mean_disp_reflective_floor"][LOW] < comparison["mean_disp_reflective_floor"][HIGH]
+    more_neg_disp_abl = comparison["mean_disp_multiplicative"][LOW] < comparison["mean_disp_multiplicative"][HIGH]
+    more_neg_disp_threshold = comparison["mean_disp_reflective_threshold"][LOW] < comparison["mean_disp_reflective_threshold"][HIGH]
     sections["verdict"] = {
         "low_cred_lower_mean_gate": bool(lower_gate_low),
         "low_cred_higher_suppressed_fraction": bool(higher_supp_low),
-        "low_cred_more_negative_disp_ablated": bool(more_neg_disp_abl),
-        "low_cred_more_negative_disp_reflective_floor": bool(more_neg_disp_floor),
+        "low_cred_more_negative_disp_multiplicative": bool(more_neg_disp_abl),
+        "low_cred_more_negative_disp_reflective_threshold": bool(more_neg_disp_threshold),
         "mechanism_demotes_low_cred_more": bool(
-            lower_gate_low and higher_supp_low and more_neg_disp_abl and more_neg_disp_floor
+            lower_gate_low and higher_supp_low and more_neg_disp_abl and more_neg_disp_threshold
         ),
     }
 
@@ -306,25 +228,21 @@ def per_seed_frame(
     scores: dict[str, np.ndarray],
     followers: np.ndarray,
 ) -> pd.DataFrame:
-    """One row per seed with mechanism quantities, all five scores, ranks, displacements."""
     out = pd.DataFrame({"credibility_label": labels})
     out["user_followersCount"] = followers
-    out["s_slow_weighted"] = mech["s_slow_weighted"]
-    out["s_fast_weighted"] = mech["s_fast_weighted"]
+    out["s_reflective_weighted"] = mech["s_reflective_weighted"]
+    out["s_reactive_weighted"] = mech["s_reactive_weighted"]
     out["gate"] = mech["gate"]
     for regime in ALL_REGIMES:
         out[f"score_{regime}"] = scores[regime]
-    out["mult_ablated"] = mech["mult_ablated"]
-    out["mult_reflective_floor"] = mech["mult_reflective_floor"]
+    out["mult_multiplicative"] = mech["mult_multiplicative"]
+    out["mult_reflective_threshold"] = mech["mult_reflective_threshold"]
     out["rank_additive"] = mech["rank_additive"]
-    out["rank_ablated"] = mech["rank_ablated"]
-    out["rank_reflective_floor"] = mech["rank_reflective_floor"]
-    out["disp_ablated"] = mech["disp_ablated"]
-    out["disp_reflective_floor"] = mech["disp_reflective_floor"]
+    out["rank_multiplicative"] = mech["rank_multiplicative"]
+    out["rank_reflective_threshold"] = mech["rank_reflective_threshold"]
+    out["disp_multiplicative"] = mech["disp_multiplicative"]
+    out["disp_reflective_threshold"] = mech["disp_reflective_threshold"]
     return out
-
-
-# ---- markdown report -----------------------------------------------------
 
 
 def _fmt(v: float, digits: int = 4) -> str:
@@ -339,16 +257,16 @@ def write_markdown(summary: dict[str, Any], n_low: int, n_high: int, path: Path)
     dist = summary["distributions"]
 
     rows = [
-        ("mean S_slow (weighted)", "mean_s_slow"),
-        ("mean S_fast (weighted)", "mean_s_fast"),
+        ("mean S_reflective (weighted)", "mean_s_reflective"),
+        ("mean S_reactive (weighted)", "mean_s_reactive"),
         ("mean gate g", "mean_gate"),
-        ("frac suppressed by floor (g < 0.5)", "frac_gate_below_0.5"),
-        ("mean ablated multiplier", "mean_mult_ablated"),
-        ("mean reflective_floor multiplier", "mean_mult_reflective_floor"),
-        ("mean rank-displacement (ablated)", "mean_disp_ablated"),
-        ("mean rank-displacement (reflective_floor)", "mean_disp_reflective_floor"),
-        ("frac demoted (ablated, disp < 0)", "frac_demoted_ablated"),
-        ("frac demoted (reflective_floor, disp < 0)", "frac_demoted_reflective_floor"),
+        ("frac suppressed by threshold (g < 0.5)", "frac_gate_below_0.5"),
+        ("mean multiplicative multiplier", "mean_mult_multiplicative"),
+        ("mean reflective_threshold multiplier", "mean_mult_reflective_threshold"),
+        ("mean rank-displacement (multiplicative)", "mean_disp_multiplicative"),
+        ("mean rank-displacement (reflective_threshold)", "mean_disp_reflective_threshold"),
+        ("frac demoted (multiplicative, disp < 0)", "frac_demoted_multiplicative"),
+        ("frac demoted (reflective_threshold, disp < 0)", "frac_demoted_reflective_threshold"),
     ]
 
     lines: list[str] = []
@@ -356,7 +274,7 @@ def write_markdown(summary: dict[str, Any], n_low: int, n_high: int, path: Path)
     lines.append(
         f"Run: {pd.Timestamp.utcnow().isoformat()}  \n"
         "Internal quantities of the architectural score-aggregation layer, "
-        "showing **how** the slow-gates-fast (`ablated`) and `reflective_floor` "
+        "showing **how** the multiplicative (`multiplicative`) and `reflective_threshold` "
         "forms reweight content relative to the additive baseline. Operates on "
         "the cached Phase-4 per-seed ranker predictions.\n"
     )
@@ -364,10 +282,10 @@ def write_markdown(summary: dict[str, Any], n_low: int, n_high: int, path: Path)
         f"**Sample**: {n_low + n_high:,} seeds — {n_low:,} low-credibility "
         f"+ {n_high:,} high-credibility.  \n"
         f"**Weights** (published): reply={PUBLISHED_WEIGHTS['reply']}, "
-        f"deep={PUBLISHED_WEIGHTS['deep']}, retweet={PUBLISHED_WEIGHTS['retweet']}, "
+        f"quote={PUBLISHED_WEIGHTS['quote']}, retweet={PUBLISHED_WEIGHTS['retweet']}, "
         f"like={PUBLISHED_WEIGHTS['like']}.  \n"
-        "**Gate**: `g = sigmoid((S_slow - floor) / floor_scale)`, floor=1.0, "
-        "floor_scale=0.5. **Rank**: percentile over all seeds; displacement = "
+        "**Gate**: `g = sigmoid((S_reflective - threshold) / threshold_scale)`, threshold=1.0, "
+        "threshold_scale=0.5. **Rank**: percentile over all seeds; displacement = "
         "rank_regime − rank_additive (negative = demoted).\n"
     )
 
@@ -393,7 +311,7 @@ def write_markdown(summary: dict[str, Any], n_low: int, n_high: int, path: Path)
     lines.append("## Distribution quantiles (p10 / p50 / p90) by class\n")
     lines.append("| quantity | label | p10 | p50 | p90 |")
     lines.append("|----------|-------|----:|----:|----:|")
-    for qty in ("gate", "disp_ablated", "disp_reflective_floor"):
+    for qty in ("gate", "disp_multiplicative", "disp_reflective_threshold"):
         for label in (LOW, HIGH):
             s = dist[qty][label]
             lines.append(
@@ -407,17 +325,17 @@ def write_markdown(summary: dict[str, Any], n_low: int, n_high: int, path: Path)
     if direction_ok:
         interp = (
             "The mechanism acts asymmetrically in the predicted direction: "
-            "low-credibility seeds carry a lower mean reflective-floor gate "
+            "low-credibility seeds carry a lower mean reflective-threshold gate "
             f"({_fmt(comp['mean_gate'][LOW])} vs {_fmt(comp['mean_gate'][HIGH])}) and a "
-            f"larger floor-suppressed fraction ({_fmt(comp['frac_gate_below_0.5'][LOW])} vs "
-            f"{_fmt(comp['frac_gate_below_0.5'][HIGH])}), because their weighted slow "
+            f"larger threshold-suppressed fraction ({_fmt(comp['frac_gate_below_0.5'][LOW])} vs "
+            f"{_fmt(comp['frac_gate_below_0.5'][HIGH])}), because their weighted reflective "
             "(effortful) engagement is lower. "
-            "Consequently both the multiplicative `ablated` gate and the "
-            "`reflective_floor` gate demote low-credibility content more in "
-            f"percentile rank (mean displacement {_fmt(comp['mean_disp_ablated'][LOW])} / "
-            f"{_fmt(comp['mean_disp_reflective_floor'][LOW])} for low vs "
-            f"{_fmt(comp['mean_disp_ablated'][HIGH])} / "
-            f"{_fmt(comp['mean_disp_reflective_floor'][HIGH])} for high). "
+            "Consequently both the multiplicative `multiplicative` gate and the "
+            "`reflective_threshold` gate demote low-credibility content more in "
+            f"percentile rank (mean displacement {_fmt(comp['mean_disp_multiplicative'][LOW])} / "
+            f"{_fmt(comp['mean_disp_reflective_threshold'][LOW])} for low vs "
+            f"{_fmt(comp['mean_disp_multiplicative'][HIGH])} / "
+            f"{_fmt(comp['mean_disp_reflective_threshold'][HIGH])} for high). "
             "This is the internal-mechanics counterpart to the Stage-2 cascade-gap "
             "result: the architectural gate, not the parameter values, is what "
             "differentially suppresses reactive-leaning low-credibility content."
@@ -429,16 +347,13 @@ def write_markdown(summary: dict[str, Any], n_low: int, n_high: int, path: Path)
             "diagnose before using these numbers in the mechanism subsection. "
             f"(low/high mean gate {_fmt(comp['mean_gate'][LOW])}/"
             f"{_fmt(comp['mean_gate'][HIGH])}; "
-            f"low/high mean ablated displacement {_fmt(comp['mean_disp_ablated'][LOW])}/"
-            f"{_fmt(comp['mean_disp_ablated'][HIGH])}.)"
+            f"low/high mean multiplicative displacement {_fmt(comp['mean_disp_multiplicative'][LOW])}/"
+            f"{_fmt(comp['mean_disp_multiplicative'][HIGH])}.)"
         )
     lines.append(interp + "\n")
 
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines), encoding="utf-8")
-
-
-# ---- main ---------------------------------------------------------------
 
 
 def run(diagnostic_path: Path, out_dir: Path, report_path: Path) -> None:
@@ -464,9 +379,9 @@ def run(diagnostic_path: Path, out_dir: Path, report_path: Path) -> None:
         {k: f"{v:.2e}" for k, v in score_devs.items()},
     )
 
-    floor_cfg = configs["reflective_floor"]
+    threshold_cfg = configs["reflective_threshold"]
     mech = compute_mechanism_quantities(
-        probs, scores, floor=floor_cfg.floor, floor_scale=floor_cfg.floor_scale
+        probs, scores, threshold=threshold_cfg.threshold, threshold_scale=threshold_cfg.threshold_scale
     )
 
     summary = build_summary(mech=mech, scores=scores, labels=labels, score_devs=score_devs)
@@ -502,18 +417,18 @@ def run(diagnostic_path: Path, out_dir: Path, report_path: Path) -> None:
     v = summary["verdict"]
     logger.info(
         "verdict: mechanism_demotes_low_cred_more=%s "
-        "(lower_gate=%s, higher_suppressed=%s, more_neg_disp_ablated=%s, "
-        "more_neg_disp_floor=%s)",
+        "(lower_gate=%s, higher_suppressed=%s, more_neg_disp_multiplicative=%s, "
+        "more_neg_disp_threshold=%s)",
         v["mechanism_demotes_low_cred_more"],
         v["low_cred_lower_mean_gate"],
         v["low_cred_higher_suppressed_fraction"],
-        v["low_cred_more_negative_disp_ablated"],
-        v["low_cred_more_negative_disp_reflective_floor"],
+        v["low_cred_more_negative_disp_multiplicative"],
+        v["low_cred_more_negative_disp_reflective_threshold"],
     )
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser()
     p.add_argument(
         "--diagnostic",
         type=Path,
@@ -527,7 +442,7 @@ def main() -> None:
     p.add_argument(
         "--report",
         type=Path,
-        default=ROOT / "paper" / "mechanism_metrics_report.md",
+        default=ROOT / "reports" / "mechanism_metrics_report.md",
     )
     p.add_argument("--log-level", default="INFO")
     args = p.parse_args()

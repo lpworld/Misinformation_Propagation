@@ -1,8 +1,3 @@
-# Demonstration run, Stage 1 loop on the bundled sample.
-# Trains a small ranker on the 30k-tweet sample, simulates 100 cascades
-# for 1,000 users under the additive regime, and writes the Stage 1
-# validation metrics and a short report. Runs in a few minutes on CPU.
-
 random_seed: 1337
 
 data:

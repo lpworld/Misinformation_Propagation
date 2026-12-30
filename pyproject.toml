@@ -1,7 +1,11 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "misinformation-mechanism-repro"
 version = "1.0.0"
-description = "Reproducibility package: component-level study of engagement fungibility in an engagement-based recommender."
+description = "Replication package: engagement fungibility in an engagement-based recommender."
 requires-python = ">=3.10,<3.13"
 dependencies = [
     "pandas>=2.2,<3",
@@ -22,6 +26,9 @@ dependencies = [
 dev = [
     "pytest>=8",
 ]
+
+[tool.setuptools]
+packages = ["analysis", "ranker", "simulation"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

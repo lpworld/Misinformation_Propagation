@@ -1,48 +1,3 @@
-"""Truncation sensitivity analysis for the Phase 4 ``cascade_size`` contrast.
-
-Background (design log 2026-04-26 — Phase 4 v4): under the corrected slow/fast
-partition, the bootstrap CI on the ablated regime's cascade_size contrast
-came in at [-9.39, +1.71] — heavily skewed negative but not strictly excluding
-zero. Separately, Stage 1 calibration shows the simulator over-produces
-engagement at the p90 by ~3× from observed (design log 2026-04-26 — NB event
-model entry). These two facts are potentially related: the borderline-null
-on cascade_size may be driven by simulator behavior in exactly the regime
-where the simulator is least calibrated.
-
-This script asks: does the cascade_size contrast survive when we constrain
-the analysis to the body of the distribution where the simulator is well
-calibrated? Cap the per-cascade replicate-mean cascade_size at a quantile
-drawn from the *observed* aggregate-engagement distribution
-(``replyCount + retweetCount + quoteCount`` per conversation — the
-observed analog of the simulator's ``n_reply + n_retweet + n_deep``), then
-recompute the paired bootstrap contrast on the capped values.
-
-Three possible outcomes, all valid:
-
-1. **Truncated contrast strengthens (CI moves further from zero):**
-   the original null was a tail-noise artifact; the architectural finding
-   is real on cascade_size too.
-2. **Truncated contrast weakens (CI moves closer to zero or reverses sign):**
-   the original tentative-negative point estimate was driven by simulator
-   tail behavior; the cascade_size finding doesn't survive sensitivity.
-3. **Truncated contrast is similar to untruncated:** the tail isn't
-   load-bearing in either direction; the borderline-null is what it is.
-
-Whatever the outcome, document and report it. The quantile sweep is
-pre-specified in the config; do not tune the cap to get a desired answer.
-
-This is an additional analysis script. It does NOT modify ``analysis/
-run_phase4.py``, ``analysis/run_phase5.py``, or any cached Phase 4
-outputs — it reads ``data/processed/phase4/ablation_per_cascade.parquet``
-and writes a new report ``paper/phase4_truncation_sensitivity.md``. The
-original Phase 4 results remain exactly reproducible as run.
-
-Run::
-
-    uv run python -m analysis.run_truncation_sensitivity \\
-        --config configs/experiment_truncation_sensitivity.yaml
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -70,8 +25,6 @@ logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[1]
 
 
-# ---- config + utilities ------------------------------------------------
-
 def _load_config(path: Path) -> dict[str, Any]:
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
@@ -95,17 +48,14 @@ def _timed(label: str, timings: dict[str, float]):
         logger.info("✓ %s — %.2fs", label, dt)
 
 
-# ---- core computation --------------------------------------------------
-
 @dataclass(frozen=True)
 class TruncatedContrast:
-    """Paired bootstrap contrast on cascade_size after capping at a quantile."""
 
     quantile: float
     cap_value: float
     n_low_kept: int
     n_high_kept: int
-    n_low_clipped: int           # cascades whose baseline value exceeded cap
+    n_low_clipped: int
     n_high_clipped: int
     regime_a: str
     regime_b: str
@@ -120,14 +70,6 @@ def replicate_mean_wide(
     metric_col_expr,
     regimes: tuple[str, ...],
 ) -> pd.DataFrame:
-    """Build a wide per-cascade frame: one row per cascade, one column per regime.
-
-    ``metric_col_expr`` is a callable that takes the per-cascade DataFrame and
-    returns a 1-D numpy array of per-row metric values (e.g.,
-    ``n_reply + n_retweet + n_deep``). We average those values across
-    replicates for each (regime, cascade_id) — this is the
-    "AFTER replicate-averaging" choice from the truncation design.
-    """
     work = per_cascade[
         ["regime", "replicate", "cascade_id", "credibility_label"]
     ].copy()
@@ -151,10 +93,10 @@ def replicate_mean_wide(
 
 
 def _cascade_size_expr(pc: pd.DataFrame) -> np.ndarray:
-    return (pc["n_reply"] + pc["n_retweet"] + pc["n_deep"]).to_numpy(dtype=np.float64)
+    return (pc["n_reply"] + pc["n_retweet"] + pc["n_quote"]).to_numpy(dtype=np.float64)
 
 
-def _audience_reach_expr(pc: pd.DataFrame) -> np.ndarray:
+def _exposure_expr(pc: pd.DataFrame) -> np.ndarray:
     return pc["total_exposures"].to_numpy(dtype=np.float64)
 
 
@@ -164,13 +106,6 @@ def winsorize_wide(
     regimes: tuple[str, ...],
     cap: float,
 ) -> tuple[pd.DataFrame, dict[str, dict[str, int]]]:
-    """Clip per-regime values at ``cap`` and return a count of clipped rows.
-
-    Winsorization preserves cascade pairing across regimes (every cascade
-    still has an entry under every regime), which is required for the
-    paired bootstrap to make sense. The returned counts split by label so
-    the report can show whether clipping bites asymmetrically.
-    """
     out = wide.copy()
     counts: dict[str, dict[str, int]] = {}
     for regime in regimes:
@@ -199,7 +134,6 @@ def truncated_bootstrap_contrast(
     rng: np.random.Generator,
     clip_counts: dict[str, dict[str, int]],
 ) -> TruncatedContrast:
-    """Paired bootstrap on the clipped values; mirrors ``cascade_bootstrap_contrast``."""
     bc = cascade_bootstrap_contrast(
         wide_clipped,
         regime_a=regime_a,
@@ -225,8 +159,6 @@ def truncated_bootstrap_contrast(
     )
 
 
-# ---- driver ------------------------------------------------------------
-
 def run(config_path: Path) -> None:
     config_path = Path(config_path).resolve()
     cfg = _load_config(config_path)
@@ -245,7 +177,6 @@ def run(config_path: Path) -> None:
             "`uv run python -m analysis.run_phase4` first."
         )
 
-    # --- 1. observed cap distribution ----------------------------------
     with _timed(f"load observed parquet ({obs_path.name})", timings):
         obs_df = pd.read_parquet(obs_path, columns=[
             "conversationId", "replyCount", "retweetCount", "quoteCount",
@@ -260,7 +191,6 @@ def run(config_path: Path) -> None:
             float(np.percentile(obs_cascade_size, 99)),
         )
 
-    # --- 2. cached Phase 4 per-cascade frame ---------------------------
     with _timed(f"load Phase 4 per-cascade ({pc_path.name})", timings):
         pc = pd.read_parquet(pc_path)
         if "credibility_label" not in pc.columns:
@@ -284,16 +214,14 @@ def run(config_path: Path) -> None:
             ),
         )
 
-    # --- 3. per-cascade replicate means (cascade_size + audience_reach)
-    with _timed("replicate-mean per cascade (cascade_size, audience_reach)", timings):
+    with _timed("replicate-mean per cascade (cascade_size, exposure)", timings):
         wide_size = replicate_mean_wide(
             labeled, metric_col_expr=_cascade_size_expr, regimes=regimes,
         )
         wide_reach = replicate_mean_wide(
-            labeled, metric_col_expr=_audience_reach_expr, regimes=regimes,
+            labeled, metric_col_expr=_exposure_expr, regimes=regimes,
         )
 
-    # --- 4. baseline (untruncated) bootstrap contrasts -----------------
     n_boot = int(cfg["bootstrap"]["iterations"])
     with _timed(f"baseline bootstrap (untruncated, n={n_boot})", timings):
         rng = np.random.default_rng(seed)
@@ -307,13 +235,12 @@ def run(config_path: Path) -> None:
             )
             bc_reach = cascade_bootstrap_contrast(
                 wide_reach, regime_a=baseline_regime, regime_b=regime,
-                metric_name="audience_reach",
+                metric_name="exposure",
                 n_bootstrap=n_boot, rng=rng,
             )
             baseline_size[regime] = bc_size
             baseline_reach[regime] = bc_reach
 
-    # --- 5. truncated bootstrap contrasts at each quantile -------------
     quantiles = [float(q) for q in cfg["truncation"]["quantiles"]]
     if cfg["truncation"].get("mode", "winsorize") != "winsorize":
         raise NotImplementedError(
@@ -333,8 +260,6 @@ def run(config_path: Path) -> None:
                 wide_size, regimes=regimes, cap=cap,
             )
             truncated[q] = {}
-            # Reseed per quantile so each quantile's bootstrap is reproducible
-            # given (seed, q) without entanglement to sweep ordering.
             rng_q = np.random.default_rng(seed + int(q))
             for regime in comparator_regimes:
                 truncated[q][regime] = truncated_bootstrap_contrast(
@@ -355,7 +280,6 @@ def run(config_path: Path) -> None:
                 ),
             )
 
-    # --- 6. write report + JSON metrics --------------------------------
     write_report(
         config_path=config_path,
         cfg=cfg,
@@ -396,7 +320,7 @@ def run(config_path: Path) -> None:
                 }
                 for regime, bc in baseline_size.items()
             },
-            "audience_reach": {
+            "exposure": {
                 regime: {
                     "diff_point": bc.diff_point,
                     "diff_ci_lo": bc.diff_ci_lo,
@@ -439,8 +363,6 @@ def run(config_path: Path) -> None:
         logger.info("  %-55s %8.2fs", label, dt)
 
 
-# ---- report ------------------------------------------------------------
-
 def _sign_marker(ci_lo: float, ci_hi: float) -> str:
     if ci_hi < 0:
         return "**< 0**"
@@ -455,20 +377,14 @@ def _interpret_shift(
     trunc_lo: float,
     trunc_hi: float,
 ) -> str:
-    """Compare a truncated CI to the baseline CI (both for the same regime).
-
-    We compare the sign-status of each CI; ties go to "similar".
-    """
     base_sign = _sign_marker(baseline_lo, baseline_hi)
     trunc_sign = _sign_marker(trunc_lo, trunc_hi)
     if base_sign == trunc_sign:
-        # Same sign-status; check if CI moved further from / closer to zero.
         base_dist = min(abs(baseline_lo), abs(baseline_hi))
         trunc_dist = min(abs(trunc_lo), abs(trunc_hi))
         if abs(trunc_dist - base_dist) < 0.5:
             return "similar"
         return "further from 0" if trunc_dist > base_dist else "closer to 0"
-    # Sign-status flipped.
     if base_sign == "≈ 0" and trunc_sign == "**< 0**":
         return "**strengthens** (now strictly < 0)"
     if base_sign == "≈ 0" and trunc_sign == "**> 0**":
@@ -510,7 +426,7 @@ def write_report(
     lines.append("## 1. Motivation\n")
     lines.append(
         "Phase 4 v4 returned a borderline-null on the **`cascade_size`** "
-        f"primary metric (ablated bootstrap CI on the regime − {baseline_regime} "
+        f"primary metric (multiplicative bootstrap CI on the regime − {baseline_regime} "
         "contrast was [-9.39, +1.71] — heavily skewed negative but not "
         "strictly excluding zero). Stage 1 calibration shows the simulator "
         "over-produces engagement at the p90 by ~3× from observed. The "
@@ -520,7 +436,7 @@ def write_report(
         "cascade_size at quantiles drawn from the **observed** "
         "aggregate-engagement distribution (`replyCount + retweetCount + "
         "quoteCount` per conversation — the observed-side analog of the "
-        "simulator's `n_reply + n_retweet + n_deep`), then recomputes the "
+        "simulator's `n_reply + n_retweet + n_quote`), then recomputes the "
         "paired bootstrap contrast. The cap source is observed (not "
         "simulated) — using simulated quantiles would defeat the purpose.\n\n"
         "**Quantile sweep is pre-specified in the config**; the report "
@@ -570,13 +486,13 @@ def write_report(
     for regime in comparator_regimes:
         bc = baseline_reach[regime]
         lines.append(
-            f"| audience_reach | `{regime}` | {bc.diff_point:+.3f} | "
+            f"| exposure | `{regime}` | {bc.diff_point:+.3f} | "
             f"[{bc.diff_ci_lo:+.3f}, {bc.diff_ci_hi:+.3f}] | "
             f"{_sign_marker(bc.diff_ci_lo, bc.diff_ci_hi)} |"
         )
     lines.append("")
     lines.append(
-        "*Note:* `audience_reach` is included as untruncated context only "
+        "*Note:* `exposure` is included as untruncated context only "
         "(it has no observed-side analog the cap could be drawn from, and "
         "its Phase 4 CI was already strictly < 0). Truncation is applied "
         "to `cascade_size` only — that is the metric whose sensitivity "
@@ -602,7 +518,6 @@ def write_report(
             "diff_point | 95% CI | sign | vs. baseline |"
         )
         lines.append("|---|---|---|---|---|---|---|---|")
-        # Baseline row first, for visual comparison.
         lines.append(
             f"| *(none)* | — | {bc_base.n_low} (—) | {bc_base.n_high} (—) | "
             f"{bc_base.diff_point:+.3f} | "
@@ -633,12 +548,12 @@ def write_report(
         "baseline was strictly < 0, *or* truncated CI moves closer to "
         "zero. The original tentative-negative was driven by simulator "
         "tail behavior; the cascade_size finding doesn't survive "
-        "sensitivity. Audience_reach (already strictly < 0 in baseline) "
+        "sensitivity. Exposure (already strictly < 0 in baseline) "
         "carries the architectural claim.\n"
         "3. **Similar** — sign-status unchanged and CI distance from 0 "
         "moves by < 0.5. The tail isn't load-bearing in either direction; "
         "the borderline-null is what it is.\n\n"
-        "Read the per-quantile rows in §4 row-by-row against these "
+        "Read the per-quantile rows in Section 4 row-by-row against these "
         "categories. The point is **not** to pick the quantile that gives "
         "the cleanest answer — it's to see whether the answer is stable "
         "across the body-vs-tail spectrum.\n"
@@ -649,7 +564,7 @@ def write_report(
         "- **Cap source:** observed `replyCount + retweetCount + quoteCount` "
         "per conversation (`analysis.validation.observed_aggregate_engagement`).\n"
         "- **Cap target:** simulator per-cascade replicate-mean "
-        "`cascade_size = n_reply + n_retweet + n_deep`. Computed AFTER "
+        "`cascade_size = n_reply + n_retweet + n_quote`. Computed AFTER "
         "averaging across replicates so the cap acts on each cascade's "
         "central tendency.\n"
         "- **Winsorization:** values exceeding the cap are clipped *to* the "
@@ -662,7 +577,7 @@ def write_report(
         "quantile) so quantile sweeps are reproducible without "
         "entanglement.\n"
         "- **What this does NOT touch:** the original Phase 4 outputs, "
-        "Phase 5 outputs, or the pre-registration. This is an "
+        "Phase 5 outputs, or the analysis plan. This is an "
         "additional sensitivity analysis. Phase 4's cached parquet is "
         "read-only.\n"
     )

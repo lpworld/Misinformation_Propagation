@@ -1,34 +1,3 @@
-"""RB4 — feature-subset robustness (revision item 4).
-
-Trains MaskNet variants on different ranker feature subsets, evaluates the
-score-level architectural contrast on the labeled Phase-4 seed pool, and
-reports whether the ablated/retuned sign asymmetry survives across feature
-designs.
-
-Score-level contrast vs. audience_reach: under fixed simulator calibration
-the audience_reach contrast (§ 6.2.1) is monotone in the per-seed score,
-so the SIGN of the score-level contrast tracks the audience_reach sign.
-This is the right comparison for a robustness check across feature
-subsets — we test whether the architectural-property signature
-(opposite signs of ablated vs retuned) survives, not whether magnitudes
-exactly match. See § 6.5 Sweep 8 for the result and limitations.
-
-Subsets tested:
-
-* **full** — baseline, all 17 features (sanity check).
-* **tweet_time_only** — no account features. Tests "does the architecture
-  still target reactive vs reflective in the absence of any
-  prestige/popularity signal?"
-* **account_only** — no tweet- or time-side features. Tests "does the
-  architecture work purely off author-level features?"
-* **minimal_3** — log_followers, log_text_length, has_url. Stripped to
-  the bare minimum.
-
-Run::
-
-    uv run python -m analysis.run_feature_subset_sweep
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -83,11 +52,9 @@ SUBSETS: dict[str, list[str]] = {
 
 
 def _subset_indices(names: list[str]) -> tuple[list[int], int]:
-    """Return (indices into full FEATURE_NAMES, n_continuous_in_subset)."""
     name_to_idx = {n: i for i, n in enumerate(FEATURE_NAMES)}
     indices = [name_to_idx[n] for n in names]
     n_continuous = sum(1 for n in names if n in CONTINUOUS_FEATURES)
-    # Ensure subset is in canonical order (continuous first, binary after).
     indices_sorted = sorted(indices, key=lambda i: (i >= len(CONTINUOUS_FEATURES), i))
     return indices_sorted, n_continuous
 
@@ -147,7 +114,6 @@ def _train_subset_masknet(
             loss.backward()
             optim.step()
 
-    # Validation AUCs
     aucs: dict[str, float] = {}
     model.eval()
     with torch.no_grad():
@@ -183,7 +149,6 @@ def _bootstrap_score_contrast(
     *, regime_b: str, regime_a: str = "additive",
     n_bootstrap: int = 1000, seed: int = 1337,
 ) -> dict[str, float]:
-    """Paired bootstrap: ((mean_low_b - mean_high_b) - (mean_low_a - mean_high_a))."""
     rng = np.random.default_rng(seed)
     a_low = scores_low[regime_a]
     a_high = scores_high[regime_a]
@@ -213,7 +178,7 @@ def run(config_path: Path) -> None:
 
     out_dir = ROOT / "data" / "processed" / "phase5_extra" / "feature_subsets"
     out_dir.mkdir(parents=True, exist_ok=True)
-    report_path = ROOT / "paper" / "phase5_extra_feature_subsets_report.md"
+    report_path = ROOT / "reports" / "phase5_extra_feature_subsets_report.md"
 
     primary_parquet = ROOT / cfg["data"]["part_parquet"]
     logger.info("loading %s", primary_parquet)
@@ -229,7 +194,7 @@ def run(config_path: Path) -> None:
     high_mask = labels == HIGH
 
     scoring_cfgs = make_default_configs()
-    regimes = ("additive", "ablated", "additive_retuned")
+    regimes = ("additive", "multiplicative", "additive_reweighted")
 
     results: dict[str, Any] = {"subsets": {}}
     for subset_name, subset_features in SUBSETS.items():
@@ -257,7 +222,6 @@ def run(config_path: Path) -> None:
                 scores_low, scores_high, regime_b=regime, regime_a="additive",
                 n_bootstrap=n_bootstrap, seed=seed,
             )
-        # Mean scores too — useful for absolute-level inspection.
         mean_low = {r: float(scores_low[r].mean()) for r in regimes}
         mean_high = {r: float(scores_high[r].mean()) for r in regimes}
         results["subsets"][subset_name] = {
@@ -269,11 +233,11 @@ def run(config_path: Path) -> None:
             "mean_score_high": mean_high,
         }
         logger.info(
-            "  AR-equivalent score contrast (ablated vs additive): "
+            "  AR-equivalent score contrast (multiplicative vs additive): "
             "%.4f [%.4f, %.4f]",
-            contrasts["ablated"]["diff_point"],
-            contrasts["ablated"]["diff_ci_lo"],
-            contrasts["ablated"]["diff_ci_hi"],
+            contrasts["multiplicative"]["diff_point"],
+            contrasts["multiplicative"]["diff_ci_lo"],
+            contrasts["multiplicative"]["diff_ci_hi"],
         )
 
     (out_dir / "feature_subsets_metrics.json").write_text(
@@ -285,25 +249,25 @@ def run(config_path: Path) -> None:
 
 def write_report(results: dict, path: Path) -> None:
     lines: list[str] = []
-    lines.append("# RB4 — Feature-subset robustness\n")
+    lines.append("# Check 8 — Feature-subset robustness\n")
     lines.append(f"Run: {pd.Timestamp.utcnow().isoformat()}\n")
     lines.append(
         "Score-level paired bootstrap on regime-vs-additive contrasts under "
         "different MaskNet feature subsets. Score-level contrast tracks the "
-        "audience_reach contrast in sign by construction (audience_reach is "
+        "exposure contrast in sign by construction (exposure is "
         "monotone in score under fixed calibration); magnitudes are not "
-        "directly comparable to the audience_reach numbers in §§ 6.2 / 6.5 "
+        "directly comparable to the exposure numbers of the main analysis "
         "because there is no simulator pass here. The test is whether the "
-        "**ablated/retuned sign asymmetry** (the architectural-property "
+        "**multiplicative/reweighted sign asymmetry** (the architectural-property "
         "signature) survives feature-design changes.\n"
     )
-    lines.append("| subset | n_features | AUC reply / retweet / like / deep | mean S low → high (additive) | ablated score-contrast vs additive | retuned score-contrast vs additive |")
+    lines.append("| subset | n_features | AUC reply / retweet / like / quote | mean S low → high (additive) | multiplicative score-contrast vs additive | reweighted score-contrast vs additive |")
     lines.append("|---|---|---|---|---|---|")
     for name, blob in results["subsets"].items():
         a = blob["auc"]
         ml = blob["mean_score_low"]; mh = blob["mean_score_high"]
-        cab = blob["score_contrast"].get("ablated", {})
-        cre = blob["score_contrast"].get("additive_retuned", {})
+        cab = blob["score_contrast"].get("multiplicative", {})
+        cre = blob["score_contrast"].get("additive_reweighted", {})
         def _fmt(d):
             if not d:
                 return "—"
@@ -312,21 +276,21 @@ def write_report(results: dict, path: Path) -> None:
         lines.append(
             f"| `{name}` | {blob['n_features']} | "
             f"{a.get('auc_reply', float('nan')):.3f} / {a.get('auc_retweet', float('nan')):.3f} / "
-            f"{a.get('auc_like', float('nan')):.3f} / {a.get('auc_deep', float('nan')):.3f} | "
+            f"{a.get('auc_like', float('nan')):.3f} / {a.get('auc_quote', float('nan')):.3f} | "
             f"{ml['additive']:.3f} → {mh['additive']:.3f} | {_fmt(cab)} | {_fmt(cre)} |"
         )
     n_strict_neg = sum(
         1 for blob in results["subsets"].values()
-        if blob["score_contrast"].get("ablated", {}).get("diff_ci_hi", 0) < 0
+        if blob["score_contrast"].get("multiplicative", {}).get("diff_ci_hi", 0) < 0
     )
     n_strict_pos = sum(
         1 for blob in results["subsets"].values()
-        if blob["score_contrast"].get("additive_retuned", {}).get("diff_ci_lo", 0) > 0
+        if blob["score_contrast"].get("additive_reweighted", {}).get("diff_ci_lo", 0) > 0
     )
     n_total = len(results["subsets"])
     lines.append(
-        f"\n**Summary:** ablated score contrast strictly < 0 in **{n_strict_neg}/{n_total}** "
-        f"subsets; additive_retuned score contrast strictly > 0 in **{n_strict_pos}/{n_total}** "
+        f"\n**Summary:** multiplicative score contrast strictly < 0 in **{n_strict_neg}/{n_total}** "
+        f"subsets; additive_reweighted score contrast strictly > 0 in **{n_strict_pos}/{n_total}** "
         f"subsets. Architectural-property signature (opposite signs) holds when both conditions "
         f"are met simultaneously.\n"
     )

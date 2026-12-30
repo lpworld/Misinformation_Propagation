@@ -1,30 +1,3 @@
-"""Phase 5 extra — supplementary robustness sweeps (RB1, RB2, RB3a/b).
-
-Adds three sensitivity sweeps beyond the original Phase 5 four:
-
-* **RB1 — cross-product (partition × ranker_seed).** Runs every cell of
-  4 partitions × 5 ranker seeds = 20 Phase-4 pipelines. Tests whether
-  the architectural-claim signature survives interactions between the
-  two largest pre-existing sensitivity axes (Sweep 2 × Sweep 3).
-* **RB2 — user-sample-size sensitivity.** Varies ``n_users`` across
-  {25K, 50K, 100K} on the default partition + baseline ranker. Tests
-  whether the audience_reach contrast scales sensibly with simulator
-  pool size.
-* **RB3 — enlarged training corpus.** Trains MaskNet on the union of
-  several USC parts (parts 1+2 minimally; parts 1-5 if available on
-  disk), then reruns Phase 4 with the new ranker. Addresses the §E
-  "stronger defense" question: does the architectural finding survive
-  on a better-trained ranker?
-
-All three sweeps share the Phase-4 backbone via
-``analysis.run_phase5._run_variant``.
-
-Run::
-
-    uv run python -m analysis.run_phase5_extra \
-        --config configs/experiment_phase5_extra.yaml
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -83,12 +56,6 @@ def _load_or_train_seed_ranker(
     seeds_root: Path,
     baseline_load_dir: Path,
 ):
-    """Resolve a ranker for a given seed_id.
-
-    seed=1337 → the baseline ranker checkpoint (Phase 3 full).
-    Other seeds → checkpoint under ``seeds_root/seed_{seed_id}/`` if exists,
-    otherwise train and save it there.
-    """
     if seed_id == 1337:
         return load_ranker(baseline_load_dir)
     seed_dir = seeds_root / f"seed_{seed_id}"
@@ -104,8 +71,6 @@ def _load_or_train_seed_ranker(
     save_ranker(result, seed_dir)
     return result.model, result.scaler, {}
 
-
-# ---- RB1: cross-product (partition × ranker_seed) -----------------------
 
 def _run_cross_product(
     *,
@@ -128,9 +93,9 @@ def _run_cross_product(
             seeds_root=seeds_root, baseline_load_dir=baseline_load_dir,
         )
         for spec in partitions:
-            slow = tuple(spec["slow"])
-            fast = tuple(spec["fast"])
-            sc_set = _build_scoring_set(cfg, partition_override=(slow, fast))
+            reflective = tuple(spec["reflective"])
+            reactive = tuple(spec["reactive"])
+            sc_set = _build_scoring_set(cfg, partition_override=(reflective, reactive))
             out_v = _run_variant(
                 df=df, user_pool=user_pool, ranker=model, scaler=scaler,
                 diurnal=diurnal, seeds=seeds, cfg=cfg,
@@ -139,24 +104,22 @@ def _run_cross_product(
             cell = {
                 "ranker_seed": int(r_seed),
                 "partition": spec["name"],
-                "slow_heads": list(slow),
-                "fast_heads": list(fast),
-                "audience_reach_ablated": out_v["contrasts"]["audience_reach"]["ablated"],
-                "cascade_size_ablated": out_v["contrasts"]["cascade_size"]["ablated"],
-                "audience_reach_retuned": out_v["contrasts"]["audience_reach"]["additive_retuned"],
+                "reflective_heads": list(reflective),
+                "reactive_heads": list(reactive),
+                "exposure_multiplicative": out_v["contrasts"]["exposure"]["multiplicative"],
+                "cascade_size_multiplicative": out_v["contrasts"]["cascade_size"]["multiplicative"],
+                "exposure_reweighted": out_v["contrasts"]["exposure"]["additive_reweighted"],
             }
             out.append(cell)
             logger.info(
                 "  seed=%d partition=%s | AR_abl=%.2f [%.2f, %.2f]",
                 int(r_seed), spec["name"],
-                cell["audience_reach_ablated"]["diff_point"],
-                cell["audience_reach_ablated"]["diff_ci_lo"],
-                cell["audience_reach_ablated"]["diff_ci_hi"],
+                cell["exposure_multiplicative"]["diff_point"],
+                cell["exposure_multiplicative"]["diff_ci_lo"],
+                cell["exposure_multiplicative"]["diff_ci_hi"],
             )
     return out
 
-
-# ---- RB2: user-sample-size sensitivity ---------------------------------
 
 def _run_user_pool_sweep(
     *,
@@ -180,22 +143,20 @@ def _run_user_pool_sweep(
         )
         cell = {
             "n_users": int(n),
-            "audience_reach_ablated": out_v["contrasts"]["audience_reach"]["ablated"],
-            "cascade_size_ablated": out_v["contrasts"]["cascade_size"]["ablated"],
-            "audience_reach_retuned": out_v["contrasts"]["audience_reach"]["additive_retuned"],
+            "exposure_multiplicative": out_v["contrasts"]["exposure"]["multiplicative"],
+            "cascade_size_multiplicative": out_v["contrasts"]["cascade_size"]["multiplicative"],
+            "exposure_reweighted": out_v["contrasts"]["exposure"]["additive_reweighted"],
         }
         out.append(cell)
         logger.info(
             "  n_users=%d | AR_abl=%.2f [%.2f, %.2f]",
             int(n),
-            cell["audience_reach_ablated"]["diff_point"],
-            cell["audience_reach_ablated"]["diff_ci_lo"],
-            cell["audience_reach_ablated"]["diff_ci_hi"],
+            cell["exposure_multiplicative"]["diff_point"],
+            cell["exposure_multiplicative"]["diff_ci_lo"],
+            cell["exposure_multiplicative"]["diff_ci_hi"],
         )
     return out
 
-
-# ---- RB3: enlarged training corpus -------------------------------------
 
 def _run_enlarged_training(
     *,
@@ -207,11 +168,6 @@ def _run_enlarged_training(
     seed: int,
     out_dir: Path,
 ) -> list[dict[str, Any]]:
-    """Train ranker on enlarged corpus, rerun Phase-4 against eval_df.
-
-    ``eval_*`` are fixed across runs (we always evaluate on part_1) so the
-    contrast is purely "did training data quality change the result?".
-    """
     out: list[dict[str, Any]] = []
     runs = cfg["sweeps"]["enlarged_training"]["runs"]
     iffy = ROOT / cfg["labels"]["iffy_path"]
@@ -239,13 +195,11 @@ def _run_enlarged_training(
             model, scaler, meta = load_ranker(ranker_subdir)
             n_train = sum(len(pd.read_parquet(p, columns=["id_str"])) for p in train_paths)
         else:
-            # Concatenate parts; train one MaskNet on the union.
             logger.info("loading + concatenating training parts: %s", [p.name for p in train_paths])
             frames = [pd.read_parquet(p) for p in train_paths]
             train_df = pd.concat(frames, ignore_index=True)
             n_train = len(train_df)
             logger.info("training corpus has %s rows", f"{n_train:,}")
-            # Labels not needed for ranker training but cheap to include.
             train_df = add_labels(train_df, iffy_path=iffy, mainstream_path=mainstream)
 
             tcfg = TrainConfig(
@@ -272,22 +226,20 @@ def _run_enlarged_training(
             "status": "ok",
             "n_train": int(n_train),
             "ranker_metrics": meta.get("metrics", {}),
-            "audience_reach_ablated": out_v["contrasts"]["audience_reach"]["ablated"],
-            "cascade_size_ablated": out_v["contrasts"]["cascade_size"]["ablated"],
-            "audience_reach_retuned": out_v["contrasts"]["audience_reach"]["additive_retuned"],
+            "exposure_multiplicative": out_v["contrasts"]["exposure"]["multiplicative"],
+            "cascade_size_multiplicative": out_v["contrasts"]["cascade_size"]["multiplicative"],
+            "exposure_reweighted": out_v["contrasts"]["exposure"]["additive_reweighted"],
         }
         out.append(cell)
         logger.info(
             "  run=%s n_train=%d | AR_abl=%.2f [%.2f, %.2f]",
             name, int(n_train),
-            cell["audience_reach_ablated"]["diff_point"],
-            cell["audience_reach_ablated"]["diff_ci_lo"],
-            cell["audience_reach_ablated"]["diff_ci_hi"],
+            cell["exposure_multiplicative"]["diff_point"],
+            cell["exposure_multiplicative"]["diff_ci_lo"],
+            cell["exposure_multiplicative"]["diff_ci_hi"],
         )
     return out
 
-
-# ---- driver ------------------------------------------------------------
 
 def run(config_path: Path) -> None:
     config_path = Path(config_path).resolve()
@@ -316,34 +268,32 @@ def run(config_path: Path) -> None:
     seeds = _stratified_label_seeds(df, n_per_label, seed)
     diurnal = fit_diurnal_weights(df)
 
-    # Pre-load baseline ranker (used by RB2 + as a reference).
     with _timed("load baseline ranker", timings):
         baseline_model, baseline_scaler, _ = load_ranker(baseline_load_dir)
 
     results: dict[str, Any] = {}
 
-    with _timed("RB1: cross-product (partition × ranker_seed)", timings):
+    with _timed("Check 5: cross-product (partition × ranker_seed)", timings):
         results["cross_product"] = _run_cross_product(
             df=df, user_pool=user_pool_default, seeds=seeds, diurnal=diurnal,
             cfg=cfg, seed=seed,
             seeds_root=seeds_root, baseline_load_dir=baseline_load_dir,
         )
 
-    with _timed("RB2: user-sample-size sweep", timings):
+    with _timed("Check 6: user-sample-size sweep", timings):
         results["user_pool_sweep"] = _run_user_pool_sweep(
             df=df, seeds=seeds, diurnal=diurnal,
             model=baseline_model, scaler=baseline_scaler,
             cfg=cfg, seed=seed,
         )
 
-    with _timed("RB3: enlarged training corpus", timings):
+    with _timed("Check 7: enlarged training corpus", timings):
         results["enlarged_training"] = _run_enlarged_training(
             eval_df=df, eval_seeds=seeds,
             eval_user_pool=user_pool_default, eval_diurnal=diurnal,
             cfg=cfg, seed=seed, out_dir=out_dir,
         )
 
-    # Persist + report
     metrics_blob = {
         "config_path": str(config_path.relative_to(ROOT)),
         "config": cfg,
@@ -388,23 +338,22 @@ def write_report(
     )
     lines.append(
         "Three sweeps beyond the original Phase 5 four. Sign convention: "
-        "**`audience_reach` ablated contrast strictly < 0 = architectural-claim "
+        "**`exposure` multiplicative contrast strictly < 0 = architectural-claim "
         "signature**.\n"
     )
 
-    # RB1
-    lines.append("## RB1 — Cross-product (partition × ranker_seed)\n")
+    lines.append("## Check 5 — Cross-product (partition × ranker_seed)\n")
     lines.append(
         "Tests whether the architectural-claim signature survives "
-        "interactions between Phase 5 Sweep 2 (partition) and Sweep 3 "
+        "interactions between Check 2 (partition) and Check 3 "
         "(ranker training seed). Each cell is one Phase-4 pipeline; 4 "
         "partitions × 5 seeds = 20 cells.\n"
     )
     lines.append("| ranker_seed | partition | AR diff | 95% CI | sign | CS diff | 95% CI | sign |")
     lines.append("|---|---|---|---|---|---|---|---|")
     for c in results["cross_product"]:
-        ar = c["audience_reach_ablated"]
-        cs = c["cascade_size_ablated"]
+        ar = c["exposure_multiplicative"]
+        cs = c["cascade_size_multiplicative"]
         lines.append(
             f"| {c['ranker_seed']} | {c['partition']} | "
             f"{ar['diff_point']:.2f} | [{ar['diff_ci_lo']:.2f}, {ar['diff_ci_hi']:.2f}] | "
@@ -415,19 +364,18 @@ def write_report(
     n_cells = len(results["cross_product"])
     n_ar_neg = sum(
         1 for c in results["cross_product"]
-        if c["audience_reach_ablated"]["diff_ci_hi"] < 0
+        if c["exposure_multiplicative"]["diff_ci_hi"] < 0
     )
     n_cs_neg = sum(
         1 for c in results["cross_product"]
-        if c["cascade_size_ablated"]["diff_ci_hi"] < 0
+        if c["cascade_size_multiplicative"]["diff_ci_hi"] < 0
     )
     lines.append(
         f"\n**Summary:** AR contrast strictly < 0 in **{n_ar_neg}/{n_cells}** "
         f"cells; CS contrast strictly < 0 in **{n_cs_neg}/{n_cells}** cells.\n"
     )
 
-    # RB2
-    lines.append("## RB2 — User-sample-size sensitivity\n")
+    lines.append("## Check 6 — User-sample-size sensitivity\n")
     lines.append(
         "Default partition + baseline ranker (seed=1337). Vary "
         "``n_users``; each cell is one Phase-4 pipeline.\n"
@@ -435,8 +383,8 @@ def write_report(
     lines.append("| n_users | AR diff | 95% CI | sign | CS diff | 95% CI | sign |")
     lines.append("|---|---|---|---|---|---|---|")
     for c in results["user_pool_sweep"]:
-        ar = c["audience_reach_ablated"]
-        cs = c["cascade_size_ablated"]
+        ar = c["exposure_multiplicative"]
+        cs = c["cascade_size_multiplicative"]
         lines.append(
             f"| {c['n_users']:,} | "
             f"{ar['diff_point']:.2f} | [{ar['diff_ci_lo']:.2f}, {ar['diff_ci_hi']:.2f}] | "
@@ -446,8 +394,7 @@ def write_report(
         )
     lines.append("")
 
-    # RB3
-    lines.append("## RB3 — Enlarged training corpus\n")
+    lines.append("## Check 7 — Enlarged training corpus\n")
     lines.append(
         "Train MaskNet on the union of multiple USC parts; evaluate Phase 4 "
         "on part_1 (held fixed across runs so the contrast is "
@@ -469,31 +416,30 @@ def write_report(
             f"reply {m.get('auc_reply', float('nan')):.3f}, "
             f"retweet {m.get('auc_retweet', float('nan')):.3f}, "
             f"like {m.get('auc_like', float('nan')):.3f}, "
-            f"deep {m.get('auc_deep', float('nan')):.3f}.\n"
+            f"quote {m.get('auc_quote', float('nan')):.3f}.\n"
         )
-        ar = c["audience_reach_ablated"]
-        cs = c["cascade_size_ablated"]
+        ar = c["exposure_multiplicative"]
+        cs = c["cascade_size_multiplicative"]
         lines.append("| metric | regime | diff | 95% CI | sign |")
         lines.append("|---|---|---|---|---|")
         lines.append(
-            f"| audience_reach | ablated | {ar['diff_point']:.2f} | "
+            f"| exposure | multiplicative | {ar['diff_point']:.2f} | "
             f"[{ar['diff_ci_lo']:.2f}, {ar['diff_ci_hi']:.2f}] | "
             f"{_sign(ar['diff_ci_lo'], ar['diff_ci_hi'])} |"
         )
         lines.append(
-            f"| cascade_size | ablated | {cs['diff_point']:.2f} | "
+            f"| cascade_size | multiplicative | {cs['diff_point']:.2f} | "
             f"[{cs['diff_ci_lo']:.2f}, {cs['diff_ci_hi']:.2f}] | "
             f"{_sign(cs['diff_ci_lo'], cs['diff_ci_hi'])} |"
         )
-        rr = c["audience_reach_retuned"]
+        rr = c["exposure_reweighted"]
         lines.append(
-            f"| audience_reach | additive_retuned | {rr['diff_point']:.2f} | "
+            f"| exposure | additive_reweighted | {rr['diff_point']:.2f} | "
             f"[{rr['diff_ci_lo']:.2f}, {rr['diff_ci_hi']:.2f}] | "
             f"{_sign(rr['diff_ci_lo'], rr['diff_ci_hi'])} |"
         )
         lines.append("")
 
-    # Timings
     lines.append("## Step timings\n")
     lines.append("```")
     for label, dt in timings.items():

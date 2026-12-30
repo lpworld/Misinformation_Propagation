@@ -1,67 +1,3 @@
-"""Calibrate ``baseline_exposures`` so the simulator matches observed counts.
-
-Phase 2's hard-coded ``baseline_exposures=200`` produced cascades whose
-mean reply count was ~28× the observed mean root.replyCount. Phase 3
-calibrates the baseline against an observed target so the *current*
-(additive) regime sits at the right magnitude.
-
-Two target modes are available:
-
-* ``target="mean"`` — match the observed mean of root.replyCount. Closed
-  form from the Poisson event model:
-
-      n_reply ~ Poisson( total_exp_seed × p_reply_seed )
-      E[n_reply] = baseline_exposures × E[S_rel × p_reply]
-      baseline_exposures = target_mean / E[S_rel × p_reply]
-
-  Defensible as a first pass, but mean is a poor summary for the heavy-zero
-  observed distribution (median 0, mean 8.2 in part_1). The Phase 3 first
-  pass with this target over-predicted simulator p90 by ~5–10×.
-
-* ``target="zero_inflated"`` — match the observed P(reply=0) and the
-  observed conditional mean E[reply | reply>0] jointly via a per-cascade
-  Bernoulli activity gate. The model becomes:
-
-      a_i ~ Bernoulli(activity_pi)
-      n_reply_i = a_i × Poisson( baseline × S_rel_i × p_reply_i )
-
-  Method-of-moments calibration:
-
-      activity_pi = 1 - P_obs(reply = 0)
-      baseline_exposures = E_obs[reply | reply > 0] / E[S_rel × p_reply]
-
-  Returned ``CalibrationResult.activity_pi`` should be plumbed into
-  ``SimConfig.activity_pi`` so the simulator applies the gate. Reuse the
-  same activity_pi across all regimes (regime differences should sit in
-  the score-aggregation layer, not in the activity rate).
-
-* ``target="zero_inflated_nb"`` — same as ``zero_inflated`` plus a third
-  parameter for over-dispersion. The Poisson event model is replaced by
-  Negative Binomial via Gamma(r, μ/r)-mixed Poisson:
-
-      a_i ~ Bernoulli(activity_pi)
-      μ_i = baseline × S_rel_i × p_reply_i
-      λ_i ~ Gamma(r, μ_i / r)        # mean μ_i, variance μ_i² / r
-      n_reply_i = a_i × Poisson(λ_i)
-
-  Marginal of (n_reply | a_i = 1) is NB(r, μ_i). Method-of-moments
-  calibration of r from observed conditional non-zero variance:
-
-      r = μ_obs² / (Var_obs - μ_obs)        if Var_obs > μ_obs
-      r = ∞ (i.e., reduce to Poisson)       otherwise
-
-  Floored at ``r_floor`` (default 0.05) to avoid pathological dispersion;
-  ceilinged at ``r_ceiling`` (default 100) where NB ≈ Poisson and we
-  shouldn't bother. Same r is applied across all four heads (defensible
-  default; per-head dispersion is a Phase 5 sensitivity dial).
-
-We calibrate against the **additive** regime by default since it's our
-"current production-style" comparator — the regime the paper wants to
-match observed cascade magnitudes for. The ablated and parameter-only
-control regimes use the same calibrated baseline (they're compared against
-the calibrated additive run, not against observations directly).
-"""
-
 from __future__ import annotations
 
 import logging
@@ -79,25 +15,18 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class CalibrationResult:
-    """Outcome of one calibration step.
-
-    ``activity_pi`` is populated for ``zero_inflated`` and ``zero_inflated_nb``;
-    ``dispersion_r`` and ``target_conditional_var`` only for ``zero_inflated_nb``.
-    """
 
     target_mode: str
-    target_mean: float                  # observed mean (always populated)
-    expected_factor: float              # E[S_rel × p_reply] over seeds
+    target_mean: float
+    expected_factor: float
     baseline_exposures: float
     n_observed: int
     n_seeds: int
-    # Zero-inflated mode extras:
-    activity_pi: float | None = None    # calibrated per-cascade Bernoulli rate
-    target_p_zero: float | None = None  # observed P(reply == 0)
-    target_conditional_mean: float | None = None  # observed E[reply | reply > 0]
-    # Negative-Binomial mode extras:
-    dispersion_r: float | None = None   # NB dispersion; smaller ⇒ heavier tail
-    target_conditional_var: float | None = None  # observed Var[reply | reply > 0]
+    activity_pi: float | None = None
+    target_p_zero: float | None = None
+    target_conditional_mean: float | None = None
+    dispersion_r: float | None = None
+    target_conditional_var: float | None = None
 
 
 def _compute_S_rel(
@@ -105,7 +34,6 @@ def _compute_S_rel(
     scoring_config: ScoringConfig,
     score_normalization: str,
 ) -> tuple[np.ndarray, float]:
-    """Returns (S_rel, expected_factor) where expected_factor = E[S_rel × p_reply]."""
     S = aggregate_score(seed_probs, scoring_config)
     if score_normalization == "median":
         ref = float(np.median(S))
@@ -131,28 +59,6 @@ def calibrate_baseline_exposures(
     score_normalization: str = "median",
     floor_factor: float = 1e-6,
 ) -> CalibrationResult:
-    """Compute calibration parameters so the simulator matches observed reply counts.
-
-    Args:
-        observed_df: cleaned USC frame; we pull root.replyCount from it.
-        seed_probs: per-head probability arrays for the seed set, same as
-            produced inside the simulator.
-        scoring_config: regime to use for the score-aggregation step. Use
-            ``additive`` for production-matching calibration.
-        target: ``"mean"`` matches observed mean only; ``"zero_inflated"``
-            matches observed P(reply=0) and conditional mean jointly via a
-            per-cascade Bernoulli activity gate (recommended after the Phase 3
-            partial-match finding).
-        score_normalization: must match the simulator's
-            ``SimConfig.score_normalization`` so calibration uses the same
-            S_rel definition.
-        floor_factor: avoid divide-by-zero if the ranker is degenerate.
-
-    Returns:
-        :class:`CalibrationResult` with the calibrated parameters. For
-        ``target="zero_inflated"``, ``activity_pi`` should be plumbed into
-        ``SimConfig.activity_pi``.
-    """
     obs = observed_root_reply_counts(observed_df)
     if obs.size == 0:
         raise ValueError("no observed roots; cannot calibrate")
@@ -211,23 +117,6 @@ def calibrate_baseline_exposures(
                 target_conditional_mean=cond_mean,
             )
 
-        # zero_inflated_nb: also calibrate dispersion_r.
-        #
-        # Naive method-of-moments — r = μ²/(Var - μ) — is unreliable here
-        # because real engagement variance is dominated by a tiny power-law
-        # tail (max root.replyCount in part_1 = 20,431; non-zero
-        # variance = 147,622 vs non-zero mean = 38). The MoM r becomes
-        # tiny (~0.01), which gives the U-shaped NB body that empirically
-        # *worsens* every Stage 1 KS vs plain Poisson.
-        #
-        # Use a **trimmed-variance** estimator: drop the top 5% of non-zero
-        # observations before computing variance. This trades a tighter
-        # match on the extreme tail (which we acknowledge as a known
-        # limitation in the paper) for a much better match on the cascade
-        # body — the regime that matters for the architectural-mechanism
-        # claim. Empirical sweep on part_1 (r ∈ {Poisson, 100, …, 0.05})
-        # confirms the trimmed estimator lands near the KS-minimizing r.
-        # See design log 2026-04-26.
         r_floor = 0.05
         r_ceiling = 100.0
         trim_frac = 0.05

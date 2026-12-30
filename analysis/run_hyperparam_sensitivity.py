@@ -1,37 +1,3 @@
-"""Hyperparameter sensitivity sweep for the ablation's own hyperparameters.
-
-Shows the architectural finding is *not knife-edge* in the ablation's own
-hyperparameters:
-
-* **F1 — ablated (multiplicative gate):** sweep ``alpha`` ∈
-  {0.25, 0.5, 1.0, 2.0, 4.0, 8.0}.
-* **F2 — ratio_correction:** sweep ``alpha`` ∈ {0.25, 0.5, 1.0, 2.0, 4.0}.
-* **F3 — reflective_floor (sigmoid gate):** sweep ``floor`` ∈
-  {0.5, 1.0, 1.5, 2.0} crossed with ``floor_scale`` ∈ {0.25, 0.5, 1.0}
-  (12 cells).
-
-Design: the Phase-4 setup (data load, label join, ranker load, user-pool
-sample, label-stratified seeds, diurnal fit, and *one* additive-regime
-calibration) is run **once** and reused across every grid point — consistent
-with the design that regime differences live only in the score-aggregation
-layer (the simulator's exposure dynamics are calibrated on the additive
-regime and shared). For each grid point we build
-``scoring_configs = {"additive": <default>, "<variant>": <swept config>}``,
-run the ablation harness (``n_replicates=20``), attach credibility labels,
-run Stage 2, and record the ``audience_reach`` and ``cascade_size`` bootstrap
-contrasts (variant − additive).
-
-Run (Windows, repo root, project venv)::
-
-    .venv/Scripts/python.exe -m analysis.run_hyperparam_sensitivity
-
-Outputs:
-
-* ``data/processed/phase5_extra/hyperparam_sensitivity/sweep_results.csv``
-* ``data/processed/phase5_extra/hyperparam_sensitivity/sweep_summary.json``
-* ``paper/hyperparam_sensitivity_report.md``
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -62,36 +28,31 @@ logger = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# --- sweep grids ---------------------------------------------------------
 F1_ALPHAS: tuple[float, ...] = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0)
 F2_ALPHAS: tuple[float, ...] = (0.25, 0.5, 1.0, 2.0, 4.0)
-F3_FLOORS: tuple[float, ...] = (0.5, 1.0, 1.5, 2.0)
+F3_THRESHOLDS: tuple[float, ...] = (0.5, 1.0, 1.5, 2.0)
 F3_SCALES: tuple[float, ...] = (0.25, 0.5, 1.0)
 
-# Metrics we record the bootstrap contrast for.
-METRICS: tuple[str, ...] = ("audience_reach", "cascade_size")
+METRICS: tuple[str, ...] = ("exposure", "cascade_size")
 
-# Number of simulator replicates per grid point.
 N_REPLICATES: int = 20
 
-# --- correctness anchors -------------------------------------------------
-# These validate the pipeline end-to-end. If far off, STOP and debug.
 ANCHORS: tuple[dict[str, Any], ...] = (
     {
-        "label": "F1 ablated alpha=1.0 audience_reach",
+        "label": "F1 multiplicative alpha=1.0 exposure",
         "form": "F1",
-        "regime": "ablated",
+        "regime": "multiplicative",
         "match": {"alpha": 1.0},
-        "metric": "audience_reach",
+        "metric": "exposure",
         "target": -16.1,
         "tol": 3.0,
     },
     {
-        "label": "F3 reflective_floor floor=1.0 scale=0.5 audience_reach",
+        "label": "F3 reflective_threshold threshold=1.0 scale=0.5 exposure",
         "form": "F3",
-        "regime": "reflective_floor",
-        "match": {"floor": 1.0, "floor_scale": 0.5},
-        "metric": "audience_reach",
+        "regime": "reflective_threshold",
+        "match": {"threshold": 1.0, "threshold_scale": 0.5},
+        "metric": "exposure",
         "target": -37.8,
         "tol": 3.0,
     },
@@ -112,7 +73,6 @@ def _timed(label: str, timings: dict[str, float]):
 
 @dataclass
 class SharedSetup:
-    """Phase-4 setup artifacts reused across every grid point."""
 
     df: pd.DataFrame
     user_pool: pd.DataFrame
@@ -127,8 +87,6 @@ class SharedSetup:
 
 
 def _build_shared_setup(cfg: dict[str, Any], seed: int, timings: dict[str, float]) -> SharedSetup:
-    """Run the run_phase4 setup sequence ONCE; reuse across all grid points."""
-    # --- 1. data + labels ----------------------------------------------
     parquet = ROOT / cfg["data"]["part_parquet"]
     with _timed(f"load parquet ({parquet.name})", timings):
         df = pd.read_parquet(parquet)
@@ -147,7 +105,6 @@ def _build_shared_setup(cfg: dict[str, Any], seed: int, timings: dict[str, float
             cov["mixed"], cov["unlabeled"], 100 * cov["labeled_fraction"],
         )
 
-    # --- 2. ranker -----------------------------------------------------
     ranker_dir = ROOT / cfg["ranker"]["load_dir"]
     with _timed(f"load ranker ({ranker_dir.name})", timings):
         model, scaler, meta = load_ranker(ranker_dir)
@@ -157,7 +114,6 @@ def _build_shared_setup(cfg: dict[str, Any], seed: int, timings: dict[str, float
             meta["metrics"].get("n_params", -1),
         )
 
-    # --- 3. user pool + label-stratified seeds -------------------------
     n_users = int(cfg["simulation"]["n_users"])
     n_per_label = int(cfg["simulation"]["n_per_label"])
     with _timed(f"sample {n_users} users", timings):
@@ -169,7 +125,6 @@ def _build_shared_setup(cfg: dict[str, Any], seed: int, timings: dict[str, float
             seeds["credibility_label"].value_counts().to_dict(),
         )
 
-    # --- 4. diurnal + calibration (additive regime, ONCE) --------------
     with _timed("fit diurnal weights", timings):
         diurnal = fit_diurnal_weights(df)
 
@@ -221,11 +176,6 @@ def _run_grid_point(
     seed: int,
     n_bootstrap: int,
 ) -> dict[str, dict[str, float]]:
-    """Run one grid point: ablation + Stage 2; return variant−additive contrasts.
-
-    Returns ``{metric: {diff_point, diff_ci_lo, diff_ci_hi, sign}}`` for each
-    metric in :data:`METRICS`.
-    """
     scoring_configs: dict[str, ScoringConfig] = {
         "additive": setup.additive_config,
         variant_regime: variant_config,
@@ -241,8 +191,6 @@ def _run_grid_point(
         diurnal_weights=setup.diurnal,
     )
 
-    # Attach credibility labels onto per_cascade by cascade_id, exactly as
-    # run_phase4 does (cascade_id is the seed-row index; stable across runs).
     pc = ablation.per_cascade.copy()
     pc["credibility_label"] = setup.label_lookup.iloc[
         pc["cascade_id"].to_numpy()
@@ -284,9 +232,8 @@ def run(config_path: Path) -> None:
 
     out_dir = ROOT / "data" / "processed" / "phase5_extra" / "hyperparam_sensitivity"
     out_dir.mkdir(parents=True, exist_ok=True)
-    report_path = ROOT / "paper" / "hyperparam_sensitivity_report.md"
+    report_path = ROOT / "reports" / "hyperparam_sensitivity_report.md"
 
-    # --- shared setup (ONCE) -------------------------------------------
     with _timed("shared Phase-4 setup", timings):
         setup = _build_shared_setup(cfg, seed, timings)
 
@@ -296,8 +243,8 @@ def run(config_path: Path) -> None:
         form: str,
         regime: str,
         alpha: float | None,
-        floor: float | None,
-        floor_scale: float | None,
+        threshold: float | None,
+        threshold_scale: float | None,
         contrasts: dict[str, dict[str, float]],
     ) -> None:
         for metric in METRICS:
@@ -306,8 +253,8 @@ def run(config_path: Path) -> None:
                 "form": form,
                 "regime": regime,
                 "alpha": alpha,
-                "floor": floor,
-                "floor_scale": floor_scale,
+                "threshold": threshold,
+                "threshold_scale": threshold_scale,
                 "metric": metric,
                 "diff_point": c["diff_point"],
                 "ci_lo": c["ci_lo"],
@@ -317,60 +264,56 @@ def run(config_path: Path) -> None:
 
     base_w = dict(PUBLISHED_WEIGHTS)
 
-    # --- F1: ablated, sweep alpha --------------------------------------
-    with _timed("F1 ablated alpha sweep", timings):
+    with _timed("F1 multiplicative alpha sweep", timings):
         for alpha in F1_ALPHAS:
-            sc = ScoringConfig(regime="ablated", weights=dict(base_w), alpha=float(alpha))
+            sc = ScoringConfig(regime="multiplicative", weights=dict(base_w), alpha=float(alpha))
             contrasts = _run_grid_point(
-                setup=setup, variant_regime="ablated", variant_config=sc,
+                setup=setup, variant_regime="multiplicative", variant_config=sc,
                 seed=seed, n_bootstrap=n_bootstrap,
             )
-            _record("F1", "ablated", float(alpha), None, None, contrasts)
-            ar = contrasts["audience_reach"]
+            _record("F1", "multiplicative", float(alpha), None, None, contrasts)
+            ar = contrasts["exposure"]
             logger.info(
-                "  F1 ablated alpha=%.2f | AR=%.2f [%.2f, %.2f] (%s)",
+                "  F1 multiplicative alpha=%.2f | AR=%.2f [%.2f, %.2f] (%s)",
                 alpha, ar["diff_point"], ar["ci_lo"], ar["ci_hi"], ar["sign"],
             )
 
-    # --- F2: ratio_correction, sweep alpha -----------------------------
-    with _timed("F2 ratio_correction alpha sweep", timings):
+    with _timed("F2 ratio_form alpha sweep", timings):
         for alpha in F2_ALPHAS:
             sc = ScoringConfig(
-                regime="ratio_correction", weights=dict(base_w), alpha=float(alpha)
+                regime="ratio_form", weights=dict(base_w), alpha=float(alpha)
             )
             contrasts = _run_grid_point(
-                setup=setup, variant_regime="ratio_correction", variant_config=sc,
+                setup=setup, variant_regime="ratio_form", variant_config=sc,
                 seed=seed, n_bootstrap=n_bootstrap,
             )
-            _record("F2", "ratio_correction", float(alpha), None, None, contrasts)
-            ar = contrasts["audience_reach"]
+            _record("F2", "ratio_form", float(alpha), None, None, contrasts)
+            ar = contrasts["exposure"]
             logger.info(
-                "  F2 ratio_correction alpha=%.2f | AR=%.2f [%.2f, %.2f] (%s)",
+                "  F2 ratio_form alpha=%.2f | AR=%.2f [%.2f, %.2f] (%s)",
                 alpha, ar["diff_point"], ar["ci_lo"], ar["ci_hi"], ar["sign"],
             )
 
-    # --- F3: reflective_floor, floor × floor_scale ---------------------
-    with _timed("F3 reflective_floor floor×scale sweep", timings):
-        for floor in F3_FLOORS:
+    with _timed("F3 reflective_threshold threshold×scale sweep", timings):
+        for threshold in F3_THRESHOLDS:
             for scale in F3_SCALES:
                 sc = ScoringConfig(
-                    regime="reflective_floor", weights=dict(base_w),
-                    floor=float(floor), floor_scale=float(scale),
+                    regime="reflective_threshold", weights=dict(base_w),
+                    threshold=float(threshold), threshold_scale=float(scale),
                 )
                 contrasts = _run_grid_point(
-                    setup=setup, variant_regime="reflective_floor", variant_config=sc,
+                    setup=setup, variant_regime="reflective_threshold", variant_config=sc,
                     seed=seed, n_bootstrap=n_bootstrap,
                 )
-                _record("F3", "reflective_floor", None, float(floor), float(scale), contrasts)
-                ar = contrasts["audience_reach"]
+                _record("F3", "reflective_threshold", None, float(threshold), float(scale), contrasts)
+                ar = contrasts["exposure"]
                 logger.info(
-                    "  F3 reflective_floor floor=%.2f scale=%.2f | AR=%.2f [%.2f, %.2f] (%s)",
-                    floor, scale, ar["diff_point"], ar["ci_lo"], ar["ci_hi"], ar["sign"],
+                    "  F3 reflective_threshold threshold=%.2f scale=%.2f | AR=%.2f [%.2f, %.2f] (%s)",
+                    threshold, scale, ar["diff_point"], ar["ci_lo"], ar["ci_hi"], ar["sign"],
                 )
 
     results_df = pd.DataFrame(rows)
 
-    # --- correctness-anchor check --------------------------------------
     anchor_report = _check_anchors(results_df)
     for a in anchor_report:
         logger.info(
@@ -387,7 +330,6 @@ def run(config_path: Path) -> None:
         )
         logger.error("CORRECTNESS ANCHOR MISMATCH — %s", msg)
 
-    # --- persist outputs -----------------------------------------------
     csv_path = out_dir / "sweep_results.csv"
     results_df.to_csv(csv_path, index=False)
     logger.info("wrote %s (%d rows)", csv_path, len(results_df))
@@ -444,21 +386,21 @@ def _check_anchors(results_df: pd.DataFrame) -> list[dict[str, Any]]:
 def _build_summary(
     results_df: pd.DataFrame, anchor_report: list[dict[str, Any]]
 ) -> dict[str, Any]:
-    ar = results_df[results_df["metric"] == "audience_reach"]
+    ar = results_df[results_df["metric"] == "exposure"]
     cs = results_df[results_df["metric"] == "cascade_size"]
     n_ar = len(ar)
     n_ar_neg_point = int((ar["diff_point"] < 0).sum())
     n_ar_strict_neg = int((ar["ci_hi"] < 0).sum())
     return {
         "grid": {
-            "F1_ablated_alpha": list(F1_ALPHAS),
-            "F2_ratio_correction_alpha": list(F2_ALPHAS),
-            "F3_reflective_floor_floor": list(F3_FLOORS),
-            "F3_reflective_floor_scale": list(F3_SCALES),
+            "F1_multiplicative_alpha": list(F1_ALPHAS),
+            "F2_ratio_form_alpha": list(F2_ALPHAS),
+            "F3_reflective_threshold_threshold": list(F3_THRESHOLDS),
+            "F3_reflective_threshold_scale": list(F3_SCALES),
         },
         "n_replicates": N_REPLICATES,
         "n_grid_points": int(len(ar)),
-        "audience_reach": {
+        "exposure": {
             "n_points": n_ar,
             "n_diff_point_negative": n_ar_neg_point,
             "n_strictly_negative_ci": n_ar_strict_neg,
@@ -510,11 +452,10 @@ def write_report(
         "user pool, label-stratified seeds, diurnal fit, and one additive-regime "
         "calibration). Only the score-aggregation layer changes across cells. "
         "Contrasts are bootstrap (variant − additive); negative on "
-        "`audience_reach`/`cascade_size` = architectural-claim signature "
+        "`exposure`/`cascade_size` = architectural-claim signature "
         "(the variant closes the low-vs-high credibility propagation gap).\n"
     )
 
-    # --- correctness anchors -------------------------------------------
     lines.append("## Correctness anchors\n")
     lines.append("| anchor | got | target | |Δ| | tol | status |")
     lines.append("|---|---|---|---|---|---|")
@@ -528,7 +469,7 @@ def write_report(
 
     def _table(form: str, key_cols: list[str], header: list[str]) -> None:
         sub = results_df[results_df["form"] == form]
-        ar = sub[sub["metric"] == "audience_reach"].reset_index(drop=True)
+        ar = sub[sub["metric"] == "exposure"].reset_index(drop=True)
         cs = sub[sub["metric"] == "cascade_size"].set_index(key_cols)
         head = "| " + " | ".join(header) + " | AR diff | AR 95% CI | AR sign | CS diff | CS 95% CI | CS sign |"
         sep = "|" + "---|" * (len(header) + 6)
@@ -550,49 +491,48 @@ def write_report(
             )
         lines.append("")
 
-    lines.append("## F1 — ablated (multiplicative gate): sweep α\n")
-    lines.append("S = S_slow · (1 + α · S_fast). α scales how much fast engagement boosts slow-validated content.\n")
+    lines.append("## F1 — multiplicative (multiplicative gate): sweep α\n")
+    lines.append("S = S_reflective · (1 + α · S_reactive). α scales how much reactive engagement boosts reflective-validated content.\n")
     _table("F1", ["alpha"], ["α"])
 
-    lines.append("## F2 — ratio_correction: sweep α\n")
-    lines.append("S = S_additive / (1 + α · (S_fast / S_slow)). α scales the reactive-to-reflective penalty.\n")
+    lines.append("## F2 — ratio_form: sweep α\n")
+    lines.append("S = S_additive / (1 + α · (S_reactive / S_reflective)). α scales the reactive-to-reflective penalty.\n")
     _table("F2", ["alpha"], ["α"])
 
-    lines.append("## F3 — reflective_floor (sigmoid gate): floor × floor_scale\n")
-    lines.append("S = S_additive · σ((S_slow − floor) / floor_scale). Higher floor = stricter slow-engagement threshold; lower scale = sharper gate.\n")
-    _table("F3", ["floor", "floor_scale"], ["floor", "scale"])
+    lines.append("## F3 — reflective_threshold (sigmoid gate): threshold × threshold_scale\n")
+    lines.append("S = S_additive · σ((S_reflective − threshold) / threshold_scale). Higher threshold = stricter reflective-engagement threshold; lower scale = sharper gate.\n")
+    _table("F3", ["threshold", "threshold_scale"], ["threshold", "scale"])
 
-    # --- reading -------------------------------------------------------
-    ar_s = summary["audience_reach"]
+    ar_s = summary["exposure"]
     lines.append("## Reading — is the finding robust across the hyperparameter ranges?\n")
     robust = ar_s["all_point_negative"]
     strict = ar_s["all_strictly_negative_ci"]
-    f1 = results_df[(results_df["form"] == "F1") & (results_df["metric"] == "audience_reach")].sort_values("alpha")
+    f1 = results_df[(results_df["form"] == "F1") & (results_df["metric"] == "exposure")].sort_values("alpha")
     f1_trend = "more negative" if f1["diff_point"].iloc[-1] < f1["diff_point"].iloc[0] else "less negative"
     sentences = []
     sentences.append(
         f"Across all {ar_s['n_points']} grid points spanning the three ablation "
-        f"forms, the `audience_reach` contrast (variant − additive) "
+        f"forms, the `exposure` contrast (variant − additive) "
         f"{'is strictly negative at every point' if robust else 'is NOT uniformly negative'} "
         f"(point estimate range [{ar_s['min_diff_point']:.1f}, {ar_s['max_diff_point']:.1f}]), "
         f"and its bootstrap CI excludes zero in {ar_s['n_strictly_negative_ci']}/{ar_s['n_points']} cells."
     )
     sentences.append(
-        f"For F1 (ablated), increasing α from {F1_ALPHAS[0]} to {F1_ALPHAS[-1]} makes the "
+        f"For F1 (multiplicative), increasing α from {F1_ALPHAS[0]} to {F1_ALPHAS[-1]} makes the "
         f"contrast {f1_trend}, but it never changes sign — the gate's gap-closing direction is "
         f"preserved across a 32× range of α."
     )
     sentences.append(
-        "For F3 (reflective_floor), the contrast stays negative across all "
-        f"{len(F3_FLOORS)}×{len(F3_SCALES)} floor/scale cells; higher floors and sharper "
+        "For F3 (reflective_threshold), the contrast stays negative across all "
+        f"{len(F3_THRESHOLDS)}×{len(F3_SCALES)} threshold/scale cells; higher thresholds and sharper "
         "gates (lower scale) push the contrast more strongly negative, consistent with a "
-        "monotone strengthening of the slow-engagement requirement."
+        "monotone strengthening of the reflective-engagement requirement."
     )
     sentences.append(
         "The architectural finding is therefore "
         + ("robust and not knife-edge" if robust else "sensitive")
         + " in the ablation's own hyperparameters: the gap-closing signature does not depend on a "
-        "fine-tuned α, floor, or scale, only on the qualitative slow-gates-fast structure."
+        "fine-tuned α, threshold, or scale, only on the qualitative multiplicative structure."
     )
     lines.append(" ".join(sentences) + "\n")
 

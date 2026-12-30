@@ -1,16 +1,3 @@
-"""Multi-regime × multi-replicate simulation harness.
-
-Phase 4 needs to run the simulator multiple times — once per (scoring_regime,
-replicate_seed) — to produce CIs over the simulator's stochasticity. This
-module is a thin wrapper that loops over a regime grid and a replicate
-grid, calling :func:`simulation.cascade.simulate_cascades` and concatenating
-the per-cascade outputs with regime + replicate id columns.
-
-Output is a long-form DataFrame with one row per (regime × replicate ×
-cascade), suitable for pandas groupby aggregation in
-:mod:`analysis.hypothesis`.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -29,9 +16,8 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class AblationResult:
-    """Combined per-cascade outputs across all (regime × replicate) runs."""
-    per_cascade: pd.DataFrame  # one row per (regime, replicate, cascade)
-    per_bin: pd.DataFrame      # one row per (regime, replicate, cascade, t_hour)
+    per_cascade: pd.DataFrame
+    per_bin: pd.DataFrame
 
 
 def run_ablation(
@@ -47,32 +33,6 @@ def run_ablation(
     seed_offsets: tuple[int, ...] | None = None,
     score_multipliers: dict[str, np.ndarray] | None = None,
 ) -> AblationResult:
-    """Run simulate_cascades across (regime × replicate) and concatenate outputs.
-
-    Args:
-        seeds: cascade-seed DataFrame; reused across all runs.
-        user_pool: user-pool DataFrame; reused across all runs.
-        ranker, scaler: trained ranker artifacts.
-        scoring_configs: dict of ``regime_name -> ScoringConfig``; one
-            simulator pass per regime.
-        sim_config: base SimConfig; ``seed`` is overridden per replicate.
-        n_replicates: number of independent simulator runs per regime
-            (different RNG per replicate, same data).
-        diurnal_weights: optional length-24 hour weights, passed through to
-            the simulator unchanged.
-        seed_offsets: optional explicit replicate seeds (length n_replicates).
-            If None, uses ``sim_config.seed + i`` for i in [0, n_replicates).
-        score_multipliers: optional ``regime_name -> per-seed multiplier``
-            arrays, passed through to
-            :func:`simulation.cascade.simulate_cascades` as
-            ``score_multiplier`` for that regime only. Regimes absent from
-            the dict run unmodified. Used by the composed content-gate
-            experiments.
-
-    Returns:
-        :class:`AblationResult` with columns ``regime`` and ``replicate``
-        prepended to the per_cascade and per_bin frames.
-    """
     if n_replicates <= 0:
         raise ValueError("n_replicates must be positive")
 

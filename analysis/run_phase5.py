@@ -1,28 +1,3 @@
-"""Phase 5 driver — robustness sensitivity sweeps.
-
-Runs the Phase 4 pipeline along four sensitivity axes:
-
-1. **Ablation form:** the three pre-specified regimes plus
-   ``ratio_correction`` and ``reflective_floor`` (Phase 5 robustness
-   variants). All compared against ``additive``.
-2. **Slow/fast partition:** four defensible partition assignments around
-   the corrected default (design log 2026-04-26).
-3. **Ranker training seed:** re-trains MaskNet with several seeds; runs
-   Phase 4 against each.
-4. **Data part:** runs Phase 4 separately on part_1 and part_2 (the two
-   adjacent time slices in the cached USC sparse-checkout).
-
-For each variant, records the bootstrap-CI contrast (regime − additive)
-on cascade_size and audience_reach. The aggregate report shows whether
-the architectural-claim signature (ablated audience_reach contrast
-strictly < 0; additive_retuned > 0 or near 0) holds across all
-variants.
-
-Run::
-
-    uv run python -m analysis.run_phase5 --config configs/experiment_phase5.yaml
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -83,38 +58,30 @@ def _timed(label: str, timings: dict[str, float]):
         logger.info("✓ %s — %.2fs", label, dt)
 
 
-# ---- one-variant pipeline -----------------------------------------------
-
 def _build_scoring_set(
     cfg: dict[str, Any],
     *,
     extra_regimes: dict[str, ScoringConfig] | None = None,
     partition_override: tuple[tuple[str, ...], tuple[str, ...]] | None = None,
 ) -> dict[str, ScoringConfig]:
-    """Build the regime dict used for one ablation run.
-
-    Always includes the three default regimes (additive, ablated,
-    additive_retuned) plus any extras. If ``partition_override`` is given,
-    the ``ablated`` entry's slow_heads/fast_heads are replaced.
-    """
     out: dict[str, ScoringConfig] = {}
     defaults = make_default_configs()
     alpha = float(cfg["scoring_alpha"]) if "scoring_alpha" in cfg else 1.0
 
-    abl = defaults["ablated"]
+    abl = defaults["multiplicative"]
     if partition_override is not None:
-        slow_heads, fast_heads = partition_override
-        defaults["ablated"] = ScoringConfig(
-            regime="ablated", weights=abl.weights, alpha=alpha,
-            slow_heads=slow_heads, fast_heads=fast_heads,
+        reflective_heads, reactive_heads = partition_override
+        defaults["multiplicative"] = ScoringConfig(
+            regime="multiplicative", weights=abl.weights, alpha=alpha,
+            reflective_heads=reflective_heads, reactive_heads=reactive_heads,
         )
     else:
-        defaults["ablated"] = ScoringConfig(
-            regime="ablated", weights=abl.weights, alpha=alpha,
-            slow_heads=abl.slow_heads, fast_heads=abl.fast_heads,
+        defaults["multiplicative"] = ScoringConfig(
+            regime="multiplicative", weights=abl.weights, alpha=alpha,
+            reflective_heads=abl.reflective_heads, reactive_heads=abl.reactive_heads,
         )
 
-    for k in ("additive", "ablated", "additive_retuned"):
+    for k in ("additive", "multiplicative", "additive_reweighted"):
         out[k] = defaults[k]
     if extra_regimes:
         for k, v in extra_regimes.items():
@@ -134,10 +101,8 @@ def _run_variant(
     scoring_configs: dict[str, ScoringConfig],
     seed: int,
 ) -> dict[str, Any]:
-    """Run one Phase-4-style pipeline; return the bootstrap contrasts."""
     s = cfg["simulation"]
 
-    # Calibrate using the additive regime (per project convention).
     seed_probs = _seed_probs_internal(seeds, ranker, scaler)
     calib = calibrate_baseline_exposures(
         observed_df=df,
@@ -180,7 +145,6 @@ def _run_variant(
         bootstrap_seed=seed,
     )
 
-    # Extract just the bootstrap contrasts we care about per regime.
     out: dict[str, Any] = {
         "calibration": {
             "baseline_exposures": float(calib.baseline_exposures),
@@ -189,7 +153,7 @@ def _run_variant(
         },
         "contrasts": {},
     }
-    for metric in ("cascade_size", "audience_reach", "time_to_peak"):
+    for metric in ("cascade_size", "exposure", "time_to_peak"):
         out["contrasts"][metric] = {}
         for regime, c in stage2["bootstrap_contrasts"][metric].items():
             out["contrasts"][metric][regime] = {
@@ -199,8 +163,6 @@ def _run_variant(
             }
     return out
 
-
-# ---- driver -------------------------------------------------------------
 
 def run(config_path: Path) -> None:
     config_path = Path(config_path).resolve()
@@ -240,10 +202,7 @@ def run(config_path: Path) -> None:
         "data_part": [],
     }
 
-    # ---- Sweep 1: Alternative ablation forms --------------------------
-    with _timed("Sweep 1: ablation forms", timings):
-        # Build a regime set that includes the two robustness variants
-        # alongside the three defaults.
+    with _timed("Check 1: ablation forms", timings):
         extras = make_robustness_configs()
         sc_set = _build_scoring_set(cfg, extra_regimes=extras)
         out = _run_variant(
@@ -256,17 +215,16 @@ def run(config_path: Path) -> None:
                 continue
             entry = {
                 "regime": regime,
-                "audience_reach": out["contrasts"]["audience_reach"][regime],
+                "exposure": out["contrasts"]["exposure"][regime],
                 "cascade_size": out["contrasts"]["cascade_size"][regime],
             }
             sweep_results["ablation_form"].append(entry)
 
-    # ---- Sweep 2: Slow/fast partition variants ------------------------
-    with _timed("Sweep 2: partitions", timings):
+    with _timed("Check 2: partitions", timings):
         for spec in cfg["sweeps"]["partitions"]:
-            slow = tuple(spec["slow"])
-            fast = tuple(spec["fast"])
-            sc_set = _build_scoring_set(cfg, partition_override=(slow, fast))
+            reflective = tuple(spec["reflective"])
+            reactive = tuple(spec["reactive"])
+            sc_set = _build_scoring_set(cfg, partition_override=(reflective, reactive))
             out = _run_variant(
                 df=df, user_pool=user_pool, ranker=model, scaler=scaler,
                 diurnal=diurnal, seeds=seeds, cfg=cfg,
@@ -274,21 +232,17 @@ def run(config_path: Path) -> None:
             )
             entry = {
                 "partition": spec["name"],
-                "slow_heads": list(slow),
-                "fast_heads": list(fast),
-                "audience_reach_ablated": out["contrasts"]["audience_reach"]["ablated"],
-                "cascade_size_ablated": out["contrasts"]["cascade_size"]["ablated"],
+                "reflective_heads": list(reflective),
+                "reactive_heads": list(reactive),
+                "exposure_multiplicative": out["contrasts"]["exposure"]["multiplicative"],
+                "cascade_size_multiplicative": out["contrasts"]["cascade_size"]["multiplicative"],
             }
             sweep_results["partition"].append(entry)
 
-    # ---- Sweep 3: Ranker training seeds -------------------------------
-    with _timed("Sweep 3: ranker seeds", timings):
-        # Reuse the existing trained ranker for its own seed (1337);
-        # re-train for the others.
+    with _timed("Check 3: ranker seeds", timings):
         for r_seed in cfg["sweeps"]["ranker_seeds"]:
             seed_dir = seeds_dir / f"seed_{r_seed}"
             if r_seed == 1337 and ranker_dir.exists():
-                # Reuse the baseline ranker for the canonical seed.
                 this_model, this_scaler = model, scaler
             else:
                 if not (seed_dir / "ranker.pt").exists():
@@ -311,13 +265,12 @@ def run(config_path: Path) -> None:
             )
             entry = {
                 "ranker_seed": int(r_seed),
-                "audience_reach_ablated": out["contrasts"]["audience_reach"]["ablated"],
-                "cascade_size_ablated": out["contrasts"]["cascade_size"]["ablated"],
+                "exposure_multiplicative": out["contrasts"]["exposure"]["multiplicative"],
+                "cascade_size_multiplicative": out["contrasts"]["cascade_size"]["multiplicative"],
             }
             sweep_results["ranker_seed"].append(entry)
 
-    # ---- Sweep 4: Data parts ------------------------------------------
-    with _timed("Sweep 4: data parts", timings):
+    with _timed("Check 4: data parts", timings):
         for part_path_str in cfg["data"]["parts"]:
             part_path = ROOT / part_path_str
             df_part = pd.read_parquet(part_path)
@@ -337,12 +290,11 @@ def run(config_path: Path) -> None:
             )
             entry = {
                 "data_part": Path(part_path_str).name,
-                "audience_reach_ablated": out["contrasts"]["audience_reach"]["ablated"],
-                "cascade_size_ablated": out["contrasts"]["cascade_size"]["ablated"],
+                "exposure_multiplicative": out["contrasts"]["exposure"]["multiplicative"],
+                "cascade_size_multiplicative": out["contrasts"]["cascade_size"]["multiplicative"],
             }
             sweep_results["data_part"].append(entry)
 
-    # ---- Report -------------------------------------------------------
     write_report(
         config_path=config_path,
         cfg=cfg,
@@ -396,24 +348,23 @@ def write_report(
 
     lines.append(
         "Each sweep varies one knob and re-runs the Phase 4 pipeline. The "
-        "architectural-claim signature (per Phase 4 v4) is **ablated **"
-        "audience_reach contrast strictly < 0**. Cascade_size contrast is "
+        "architectural-claim signature (per Phase 4 v4) is **multiplicative **"
+        "exposure contrast strictly < 0**. Cascade_size contrast is "
         "the noisier propagation-outcome metric.\n"
     )
 
-    # Sweep 1: ablation forms
-    lines.append("## Sweep 1 — Alternative ablation forms\n")
+    lines.append("## Check 1 — Alternative ablation forms\n")
     lines.append(
-        "Variants beyond the pre-registered three. ``ratio_correction`` and "
-        "``reflective_floor`` share the architectural property "
-        "(privileging slow/effortful engagement) in different functional "
+        "Variants beyond the three planned forms. ``ratio_form`` and "
+        "``reflective_threshold`` share the architectural property "
+        "(privileging reflective/effortful engagement) in different functional "
         "forms; the claim predicts they should produce contrasts in the "
-        "same direction as ``ablated``.\n"
+        "same direction as ``multiplicative``.\n"
     )
-    lines.append("| regime | audience_reach diff | 95% CI | sign | cascade_size diff | 95% CI | sign |")
+    lines.append("| regime | exposure diff | 95% CI | sign | cascade_size diff | 95% CI | sign |")
     lines.append("|---|---|---|---|---|---|---|")
     for r in sweep_results["ablation_form"]:
-        ar = r["audience_reach"]
+        ar = r["exposure"]
         cs = r["cascade_size"]
         lines.append(
             f"| `{r['regime']}` | {ar['diff_point']:.3f} | "
@@ -425,19 +376,18 @@ def write_report(
         )
     lines.append("")
 
-    # Sweep 2: partitions
-    lines.append("## Sweep 2 — Slow/fast partition variants\n")
+    lines.append("## Check 2 — Reflective/reactive partition variants\n")
     lines.append(
-        "All hold the ``ablated`` regime functional form fixed; vary which "
-        "engagement heads count as slow vs. fast. The architectural claim "
-        "is robust if the audience_reach contrast stays negative across "
+        "All hold the ``multiplicative`` regime functional form fixed; vary which "
+        "engagement heads count as reflective vs. reactive. The architectural claim "
+        "is robust if the exposure contrast stays negative across "
         "defensible partitions.\n"
     )
-    lines.append("| partition | audience_reach diff | 95% CI | sign | cascade_size diff | 95% CI | sign |")
+    lines.append("| partition | exposure diff | 95% CI | sign | cascade_size diff | 95% CI | sign |")
     lines.append("|---|---|---|---|---|---|---|")
     for r in sweep_results["partition"]:
-        ar = r["audience_reach_ablated"]
-        cs = r["cascade_size_ablated"]
+        ar = r["exposure_multiplicative"]
+        cs = r["cascade_size_multiplicative"]
         lines.append(
             f"| {r['partition']} | {ar['diff_point']:.3f} | "
             f"[{ar['diff_ci_lo']:.3f}, {ar['diff_ci_hi']:.3f}] | "
@@ -448,18 +398,17 @@ def write_report(
         )
     lines.append("")
 
-    # Sweep 3: ranker seeds
-    lines.append("## Sweep 3 — Ranker training seed sensitivity\n")
+    lines.append("## Check 3 — Ranker training seed sensitivity\n")
     lines.append(
         "Re-train MaskNet with different RNG seeds; run Phase 4 against "
         "each. Tests whether the architectural finding is robust to the "
         "ranker's training stochasticity.\n"
     )
-    lines.append("| ranker_seed | audience_reach diff | 95% CI | sign | cascade_size diff | 95% CI | sign |")
+    lines.append("| ranker_seed | exposure diff | 95% CI | sign | cascade_size diff | 95% CI | sign |")
     lines.append("|---|---|---|---|---|---|---|")
     for r in sweep_results["ranker_seed"]:
-        ar = r["audience_reach_ablated"]
-        cs = r["cascade_size_ablated"]
+        ar = r["exposure_multiplicative"]
+        cs = r["cascade_size_multiplicative"]
         lines.append(
             f"| {r['ranker_seed']} | {ar['diff_point']:.3f} | "
             f"[{ar['diff_ci_lo']:.3f}, {ar['diff_ci_hi']:.3f}] | "
@@ -470,18 +419,17 @@ def write_report(
         )
     lines.append("")
 
-    # Sweep 4: data parts
-    lines.append("## Sweep 4 — Cross-temporal generalization (data parts)\n")
+    lines.append("## Check 4 — Cross-temporal generalization (data parts)\n")
     lines.append(
         "Same trained ranker (part_1) applied to each part's seeds + "
         "labels + calibration. Tests whether the architectural finding "
         "generalizes across adjacent time slices.\n"
     )
-    lines.append("| data_part | audience_reach diff | 95% CI | sign | cascade_size diff | 95% CI | sign |")
+    lines.append("| data_part | exposure diff | 95% CI | sign | cascade_size diff | 95% CI | sign |")
     lines.append("|---|---|---|---|---|---|---|")
     for r in sweep_results["data_part"]:
-        ar = r["audience_reach_ablated"]
-        cs = r["cascade_size_ablated"]
+        ar = r["exposure_multiplicative"]
+        cs = r["cascade_size_multiplicative"]
         lines.append(
             f"| {r['data_part']} | {ar['diff_point']:.3f} | "
             f"[{ar['diff_ci_lo']:.3f}, {ar['diff_ci_hi']:.3f}] | "

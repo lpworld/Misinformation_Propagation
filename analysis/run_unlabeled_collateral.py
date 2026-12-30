@@ -1,46 +1,3 @@
-"""Collateral cost of the reflective floor on UNLABELED content (referee E5).
-
-The paper's targeting evidence only ever scores the ~2.7% URL-labeled seeds.
-This script measures who *else* gets demoted: 5,000 unlabeled seeds (no
-credibility label) sampled from the same processed part_1 corpus, pooled with
-the 5,000 labeled Phase-4 seeds, ranked under additive and reflective_floor.
-
-Seed-eligibility filters, replicated from the Phase-4 seed construction
-(``analysis.run_phase4._stratified_label_seeds`` on
-``configs/experiment_phase4.yaml``):
-
-* the pool is ``data/processed/part_1.parquet`` after ``analysis.labeling
-  .add_labels`` — Phase 4 applies **no** eligibility filter beyond the label
-  match (no originals-only filter, no language filter, no engagement floor;
-  ``simulation.content.sample_seeds``'s ``originals_only`` switch is not used);
-* the labeled pools are ``credibility_label == low/high_credibility``; the
-  unlabeled pool is therefore ``credibility_label is null`` (tweets whose
-  links match neither list, or that carry no links). Rows labeled ``mixed``
-  are excluded — they are labeled, just not analyzed;
-* sampling mirrors ``_stratified_label_seeds``: ``np.random.default_rng(1337)
-  .choice`` over the pool, without replacement (pool ≫ n), same SEED_COLS.
-
-Ranker probabilities for the unlabeled seeds come from the cached trained
-ranker (+ scaler) via ``simulation.cascade._seed_probs``; the labeled seeds'
-probabilities come from the cached Phase-4 diagnostic parquet.
-
-Reported:
-
-* demotion distribution (mean, median, q10/q90, % demoted > 1 pct point) for
-  unlabeled vs low-cred vs high-cred, under POOLED (n = 10,000) ranking;
-* composition of the most-demoted pooled decile (baseline shares: 50% / 25% /
-  25%);
-* substitutability-share distribution of demoted vs undemoted unlabeled
-  content (is the collateral concentrated on the same fast-substitution
-  signature?);
-* mean predicted reactive/reflective ratio R of demoted vs undemoted
-  unlabeled seeds.
-
-Run from the repo root with the project venv::
-
-    .venv/Scripts/python.exe -m analysis.run_unlabeled_collateral
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -56,10 +13,10 @@ import yaml
 from analysis.hypothesis import HIGH, LOW
 from analysis.labeling import add_labels
 from analysis.run_solution_validation import (
-    fast_contrib,
+    reactive_contrib,
     percentile_rank,
-    reflective_floor_score,
-    slow_contrib,
+    reflective_threshold_score,
+    reflective_contrib,
 )
 from ranker.training import load_ranker
 from simulation.cascade import _seed_probs
@@ -70,28 +27,20 @@ ROOT = Path(__file__).resolve().parents[1]
 
 SEED = 1337
 N_UNLABELED = 5_000
-RATIO_EPS = 1e-3  # paper's predicted_reactive_over_reflective smoothing
-DEMOTED_THRESHOLD = 1.0  # percentile points; "% demoted > 1 pct point"
+RATIO_EPS = 1e-3
+DEMOTED_THRESHOLD = 1.0
 
 PHASE4_CONFIG = ROOT / "configs" / "experiment_phase4.yaml"
 DIAGNOSTIC_PARQUET = (
     ROOT / "data" / "processed" / "phase4" / "ranker_predictions" / "diagnostic.parquet"
 )
 OUT_DIR = ROOT / "data" / "processed" / "phase5_extra" / "unlabeled_collateral"
-REPORT_PATH = ROOT / "paper" / "unlabeled_collateral_report.md"
+REPORT_PATH = ROOT / "reports" / "unlabeled_collateral_report.md"
 
 GROUP_UNLABELED = "unlabeled"
 
 
-# ---- sampling --------------------------------------------------------------
-
-
 def sample_unlabeled_seeds(cfg: dict[str, Any], n: int, seed: int) -> pd.DataFrame:
-    """Sample ``n`` unlabeled seeds with the Phase-4 eligibility filters.
-
-    Mirrors ``analysis.run_phase4._stratified_label_seeds`` exactly, except the
-    pool predicate is ``credibility_label is null`` instead of a label match.
-    """
     part_parquet = ROOT / cfg["data"]["part_parquet"]
     logger.info("loading corpus: %s", part_parquet)
     df = pd.read_parquet(part_parquet)
@@ -120,11 +69,7 @@ def sample_unlabeled_seeds(cfg: dict[str, Any], n: int, seed: int) -> pd.DataFra
     return seeds[cols].reset_index(drop=True)
 
 
-# ---- summaries ---------------------------------------------------------------
-
-
 def demotion_stats(d: np.ndarray) -> dict[str, float]:
-    """Distribution summary of per-seed demotion (percentile points)."""
     return {
         "n": int(d.size),
         "mean": float(d.mean()),
@@ -146,9 +91,6 @@ def dist_summary(x: np.ndarray) -> dict[str, float]:
     }
 
 
-# ---- report ------------------------------------------------------------------
-
-
 def _fmt(v: float, digits: int = 3) -> str:
     return f"{v:.{digits}f}" if np.isfinite(v) else "—"
 
@@ -160,11 +102,11 @@ def write_report(results: dict[str, Any], path: Path) -> None:
     sub = results["unlabeled_demoted_vs_not"]
 
     lines: list[str] = []
-    lines.append("# Collateral cost of the reflective floor on unlabeled content\n")
+    lines.append("# Collateral cost of the reflective threshold on unlabeled content\n")
     lines.append(
         f"Run: {pd.Timestamp.utcnow().isoformat()}  \n"
         "Referee question (E5): the paper's targeting evidence only scores the ~2.7% "
-        "URL-labeled seeds — who *else* does the reflective floor demote? "
+        "URL-labeled seeds — who *else* does the reflective threshold demote? "
         f"{meta['n_unlabeled']:,} unlabeled seeds (Phase-4 eligibility filters, seed "
         f"{meta['seed']}) pooled with the {meta['n_labeled']:,} labeled Phase-4 seeds; "
         "ranking and demotion computed over the pooled n = "
@@ -174,7 +116,7 @@ def write_report(results: dict[str, Any], path: Path) -> None:
         "**Eligibility filters replicated.** Phase-4 seed sampling "
         "(`run_phase4._stratified_label_seeds`) draws from `part_1.parquet` after "
         "`add_labels` with *no* filter other than the label match (no originals-only, "
-        "no language, no engagement floor). The unlabeled pool is therefore "
+        "no language, no engagement threshold). The unlabeled pool is therefore "
         "`credibility_label is null` "
         f"({meta['unlabeled_pool_size']:,} of {meta['corpus_size']:,} rows; `mixed` "
         "rows excluded as labeled-but-unanalyzed); sampling uses the same "
@@ -182,9 +124,9 @@ def write_report(results: dict[str, Any], path: Path) -> None:
     )
     lines.append(
         "**Scoring.** Cached trained ranker + scaler → per-head probabilities; "
-        "additive S = 13.5·p_reply + 2.0·p_deep + 1.0·p_retweet + 0.5·p_like; "
-        "reflective floor = S · σ((S_slow − 1.0)/0.5); "
-        "demotion = rank-pct(additive) − rank-pct(floor), pooled percentiles.\n"
+        "additive S = 13.5·p_reply + 2.0·p_quote + 1.0·p_retweet + 0.5·p_like; "
+        "reflective threshold = S · σ((S_reflective − 1.0)/0.5); "
+        "demotion = rank-pct(additive) − rank-pct(threshold), pooled percentiles.\n"
     )
 
     lines.append("## Demotion by group (pooled ranking)\n")
@@ -214,7 +156,7 @@ def write_report(results: dict[str, Any], path: Path) -> None:
         )
     lines.append("")
 
-    lines.append("## Is the unlabeled collateral on the fast-substitution signature?\n")
+    lines.append("## Is the unlabeled collateral on the reactive-substitution signature?\n")
     lines.append(
         f"Unlabeled seeds split at demotion > {DEMOTED_THRESHOLD:g} pp "
         f"(demoted n = {sub['n_demoted']:,}, undemoted n = {sub['n_undemoted']:,}).\n"
@@ -222,9 +164,9 @@ def write_report(results: dict[str, Any], path: Path) -> None:
     lines.append("| quantity | demoted unlabeled | undemoted unlabeled |")
     lines.append("|---|---:|---:|")
     for key, name in (
-        ("substitutability_share", "substitutability share (fast / additive)"),
+        ("substitutability_share", "substitutability share (reactive / additive)"),
         ("predicted_R", "predicted reactive/reflective ratio R"),
-        ("s_slow", "slow level L = S_slow"),
+        ("s_reflective", "reflective level L = S_reflective"),
     ):
         a, b = sub["demoted"][key], sub["undemoted"][key]
         lines.append(
@@ -237,7 +179,6 @@ def write_report(results: dict[str, Any], path: Path) -> None:
         )
     lines.append("")
 
-    # ---- honest reading -------------------------------------------------
     u, lo, hi = dm[GROUP_UNLABELED], dm[LOW], dm[HIGH]
     dec_u = dec["composition"][GROUP_UNLABELED]
     sub_gap = sub["demoted"]["substitutability_share"]["mean"] - sub["undemoted"]["substitutability_share"]["mean"]
@@ -249,16 +190,16 @@ def write_report(results: dict[str, Any], path: Path) -> None:
     reading.append(
         f"**Scale of the collateral.** "
         + (
-            f"Unlabeled content is on net *promoted*, not demoted, by the floor: mean "
+            f"Unlabeled content is on net *promoted*, not demoted, by the threshold: mean "
             f"demotion {_fmt(u['mean'], 2)} pp (median {_fmt(u['median'], 2)}), with "
             f"{100 * u['frac_promoted_lt_-1pp']:.1f}% gaining more than 1 percentile point "
             f"against only {100 * u['frac_demoted_gt_1pp']:.1f}% losing more than 1 pp — "
             f"versus {100 * lo['frac_demoted_gt_1pp']:.1f}% of low-credibility and "
             f"{100 * hi['frac_demoted_gt_1pp']:.1f}% of high-credibility seeds demoted. "
-            "The typical unlabeled seed inherits rank that the floor strips from "
-            "fast-loaded labeled content."
+            "The typical unlabeled seed inherits rank that the threshold strips from "
+            "reactive-loaded labeled content."
             if net_promoted
-            else f"The reflective floor is not free for unlabeled content: "
+            else f"The reflective threshold is not free for unlabeled content: "
             f"{100 * u['frac_demoted_gt_1pp']:.1f}% of unlabeled seeds lose more than "
             f"1 percentile point (mean demotion {_fmt(u['mean'], 2)} pp, q90 "
             f"{_fmt(u['q90'], 2)} pp), compared with "
@@ -283,25 +224,25 @@ def write_report(results: dict[str, Any], path: Path) -> None:
         )
     )
     reading.append(
-        f"**Signature check.** Demoted unlabeled seeds do sit on the fast-substitution "
+        f"**Signature check.** Demoted unlabeled seeds do sit on the reactive-substitution "
         f"signature: mean substitutability share {_fmt(sub['demoted']['substitutability_share']['mean'])} "
         f"vs {_fmt(sub['undemoted']['substitutability_share']['mean'])} for undemoted "
         f"(gap {sub_gap:+.3f}), and mean predicted R "
         f"{_fmt(sub['demoted']['predicted_R']['mean'])} vs "
         f"{_fmt(sub['undemoted']['predicted_R']['mean'])} (gap {r_gap:+.3f}). "
         + (
-            "The collateral is at least *consistent* — the floor demotes the same "
+            "The collateral is at least *consistent* — the threshold demotes the same "
             "engagement signature regardless of label, which is exactly what an "
             "architecture-level (content-blind) intervention should do."
             if sub_gap > 0 and r_gap > 0
             else "The demoted unlabeled set does NOT show a clearly elevated "
-            "fast-substitution signature — this would undercut the targeting claim "
+            "reactive-substitution signature — this would undercut the targeting claim "
             "and must be reported."
         )
     )
     reading.append(
-        "**Honest framing for the paper.** The floor cannot distinguish an unlabeled "
-        "seed with a fast-loaded engagement profile from a low-credibility one — by "
+        "**Interpretation.** The threshold cannot distinguish an unlabeled "
+        "seed with a reactive-loaded engagement profile from a low-credibility one — by "
         "design. Whether the demoted unlabeled mass is a *cost* depends on its true "
         "credibility mix, which we cannot observe; the URL-label analysis shows the "
         "signature is enriched for low-credibility where labels exist, but that "
@@ -316,9 +257,6 @@ def write_report(results: dict[str, Any], path: Path) -> None:
     logger.info("wrote report → %s", path)
 
 
-# ---- main --------------------------------------------------------------------
-
-
 def run(
     *,
     config_path: Path,
@@ -330,7 +268,6 @@ def run(
     np.random.seed(SEED)
     cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
 
-    # --- corpus + unlabeled sample ---------------------------------------
     part_parquet = ROOT / cfg["data"]["part_parquet"]
     df = pd.read_parquet(part_parquet)
     df = add_labels(
@@ -352,7 +289,6 @@ def run(
     unl = unl[cols].reset_index(drop=True)
     del df, pool
 
-    # --- ranker probabilities ---------------------------------------------
     ranker_dir = ROOT / cfg["ranker"]["load_dir"]
     logger.info("loading ranker: %s", ranker_dir)
     model, scaler, _meta = load_ranker(ranker_dir)
@@ -370,15 +306,14 @@ def run(
     p_reply = np.concatenate([probs_u["reply"], diag["p_reply"].to_numpy(np.float64)])
     p_retweet = np.concatenate([probs_u["retweet"], diag["p_retweet"].to_numpy(np.float64)])
     p_like = np.concatenate([probs_u["like"], diag["p_like"].to_numpy(np.float64)])
-    p_deep = np.concatenate([probs_u["deep"], diag["p_deep"].to_numpy(np.float64)])
+    p_quote = np.concatenate([probs_u["quote"], diag["p_quote"].to_numpy(np.float64)])
 
-    # --- pooled scoring -----------------------------------------------------
-    s_slow = slow_contrib(p_reply, p_deep)
-    s_fast = fast_contrib(p_retweet, p_like)
-    s_add = s_slow + s_fast
-    s_rf = reflective_floor_score(s_add, s_slow)
-    sub_share = s_fast / s_add
-    r_ratio = (p_retweet + p_like) / (p_reply + p_deep + RATIO_EPS)
+    s_reflective = reflective_contrib(p_reply, p_quote)
+    s_reactive = reactive_contrib(p_retweet, p_like)
+    s_add = s_reflective + s_reactive
+    s_rf = reflective_threshold_score(s_add, s_reflective)
+    sub_share = s_reactive / s_add
+    r_ratio = (p_retweet + p_like) / (p_reply + p_quote + RATIO_EPS)
 
     rank_add = percentile_rank(s_add)
     rank_rf = percentile_rank(s_rf)
@@ -389,7 +324,6 @@ def run(
     low_mask = groups == LOW
     high_mask = groups == HIGH
 
-    # --- demotion distributions ---------------------------------------------
     dm = {
         GROUP_UNLABELED: demotion_stats(demotion[u_mask]),
         LOW: demotion_stats(demotion[low_mask]),
@@ -401,7 +335,6 @@ def run(
             g, s["mean"], s["median"], s["q10"], s["q90"], s["frac_demoted_gt_1pp"],
         )
 
-    # --- most-demoted pooled decile composition ------------------------------
     n_decile = n_pooled // 10
     decile_idx = np.argsort(demotion)[-n_decile:]
     dec_groups = groups[decile_idx]
@@ -425,7 +358,6 @@ def run(
             g, cnt, 100 * share, 100 * baseline[g], composition[g]["enrichment"],
         )
 
-    # --- demoted vs undemoted unlabeled: signature ----------------------------
     d_u = demotion[u_mask]
     demoted_u = d_u > DEMOTED_THRESHOLD
     sub_block: dict[str, Any] = {
@@ -435,12 +367,12 @@ def run(
         "demoted": {
             "substitutability_share": dist_summary(sub_share[u_mask][demoted_u]),
             "predicted_R": dist_summary(r_ratio[u_mask][demoted_u]),
-            "s_slow": dist_summary(s_slow[u_mask][demoted_u]),
+            "s_reflective": dist_summary(s_reflective[u_mask][demoted_u]),
         },
         "undemoted": {
             "substitutability_share": dist_summary(sub_share[u_mask][~demoted_u]),
             "predicted_R": dist_summary(r_ratio[u_mask][~demoted_u]),
-            "s_slow": dist_summary(s_slow[u_mask][~demoted_u]),
+            "s_reflective": dist_summary(s_reflective[u_mask][~demoted_u]),
         },
     }
     logger.info(
@@ -472,10 +404,10 @@ def run(
                 "SEED_COLS columns."
             ),
             "scoring": (
-                "slow = 13.5*p_reply + 2.0*p_deep; fast = 1.0*p_retweet + 0.5*p_like; "
-                "additive = slow + fast; reflective_floor = additive * "
-                "sigmoid((slow - 1.0)/0.5); demotion = pooled rank-pct(additive) - "
-                "pooled rank-pct(reflective_floor)"
+                "reflective = 13.5*p_reply + 2.0*p_quote; reactive = 1.0*p_retweet + 0.5*p_like; "
+                "additive = reflective + reactive; reflective_threshold = additive * "
+                "sigmoid((reflective - 1.0)/0.5); demotion = pooled rank-pct(additive) - "
+                "pooled rank-pct(reflective_threshold)"
             ),
         },
         "demotion_by_group": dm,
@@ -487,22 +419,21 @@ def run(
     (out_dir / "results.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
     logger.info("wrote results → %s", out_dir / "results.json")
 
-    # Per-seed parquet for downstream plotting / auditing.
     per_seed = pd.DataFrame(
         {
             "group": groups,
             "p_reply": p_reply,
             "p_retweet": p_retweet,
             "p_like": p_like,
-            "p_deep": p_deep,
-            "s_slow": s_slow,
-            "s_fast": s_fast,
+            "p_quote": p_quote,
+            "s_reflective": s_reflective,
+            "s_reactive": s_reactive,
             "score_additive": s_add,
-            "score_reflective_floor": s_rf,
+            "score_reflective_threshold": s_rf,
             "substitutability_share": sub_share,
             "predicted_R": r_ratio,
             "rank_additive": rank_add,
-            "rank_reflective_floor": rank_rf,
+            "rank_reflective_threshold": rank_rf,
             "demotion": demotion,
         }
     )
@@ -514,7 +445,7 @@ def run(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser()
     p.add_argument("--config", type=Path, default=PHASE4_CONFIG)
     p.add_argument("--diagnostic", type=Path, default=DIAGNOSTIC_PARQUET)
     p.add_argument("--out-dir", type=Path, default=OUT_DIR)

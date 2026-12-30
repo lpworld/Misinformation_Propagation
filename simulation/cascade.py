@@ -1,25 +1,3 @@
-"""Cascade simulator (Phase 3).
-
-Phase 3 changes vs Phase 2 MVP:
-
-- **Generic ranker.** Accepts any ``nn.Module`` whose ``predict_proba``
-  returns a ``{head: tensor}`` dict (works for both ``HeavyRankerStub`` and
-  ``MaskNetRanker``). Inference runs on whatever device the model is on.
-- **Circadian exposure.** Hourly weights modulate the exposure schedule;
-  cascades posted at low-activity hours get less prompt fan-out. Diurnal
-  weights are fit from the observed corpus by
-  :func:`fit_diurnal_weights`.
-- **Vectorized cascade generation.** Builds the full
-  ``(n_seeds, n_bins, n_heads)`` Poisson rate tensor in one numpy op
-  instead of a Python for-loop over seeds. ~50× speedup at 5K cascades.
-- **Calibrated baseline_exposures.** Phase 3 driver feeds in a calibrated
-  ``baseline_exposures`` from :mod:`simulation.calibration`; it's no longer
-  hard-coded.
-
-Output is still per-cascade engagement-count time series — count-based
-primitives, not reply trees.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -37,20 +15,7 @@ from ranker.scoring import ScoringConfig, aggregate_score
 logger = logging.getLogger(__name__)
 
 
-# ---- diurnal weight fitting ---------------------------------------------
-
 def fit_diurnal_weights(df: pd.DataFrame, *, normalize: bool = True) -> np.ndarray:
-    """Empirical hour-of-day activity weights from observed tweet timestamps.
-
-    Returns a length-24 array of weights, one per UTC hour bucket. By default
-    normalized so weights average to 1.0 (so multiplying by these weights
-    leaves the daily-mean exposure rate unchanged).
-
-    The weights are based on tweet *posting* times — a coarse proxy for when
-    the audience is active, but the right shape for a Phase 3 stand-in.
-    Phase 5 sensitivity work could refine this with reply-time bucketing
-    instead.
-    """
     if "epoch" not in df.columns:
         raise ValueError("df missing 'epoch' column")
     epoch = pd.to_numeric(df["epoch"], errors="coerce").dropna().to_numpy()
@@ -61,46 +26,30 @@ def fit_diurnal_weights(df: pd.DataFrame, *, normalize: bool = True) -> np.ndarr
     if counts.sum() <= 0:
         return np.ones(24, dtype=np.float64)
     if normalize:
-        counts = counts * (24.0 / counts.sum())  # mean = 1.0
+        counts = counts * (24.0 / counts.sum())
     return counts
 
 
 def uniform_diurnal_weights() -> np.ndarray:
-    """Constant weights — useful when comparing against a no-circadian baseline."""
     return np.ones(24, dtype=np.float64)
 
 
-# ---- config ------------------------------------------------------------
-
 @dataclass(frozen=True)
 class SimConfig:
-    """Knobs for the simulator."""
 
-    n_time_bins: int = 24                 # hourly bins
-    decay_tau_hours: float = 6.0          # exposure decay time-constant
-    baseline_exposures: float = 200.0     # mean exposures per cascade at S_rel=1
-    exposure_min: float = 0.0             # floor on per-cascade total exposures
-    exposure_max: float = 50_000.0        # ceiling
-    score_normalization: str = "median"   # {"median", "mean"} for S_rel
-    use_circadian: bool = True            # multiply schedule by diurnal weights
-    # Per-cascade activity gate: a_i ~ Bernoulli(activity_pi). If None, every
-    # cascade is active (Phase 2 behavior). When set, inactive cascades have
-    # all engagement counts zeroed before output — addresses the heavy-zero
-    # observed distribution that pure Poisson with a calibrated mean can't
-    # reproduce. See design log 2026-04-26.
+    n_time_bins: int = 24
+    decay_tau_hours: float = 6.0
+    baseline_exposures: float = 200.0
+    exposure_min: float = 0.0
+    exposure_max: float = 50_000.0
+    score_normalization: str = "median"
+    use_circadian: bool = True
     activity_pi: float | None = None
-    # Dispersion parameter for the Negative-Binomial event model. None →
-    # per-bin Poisson (Phase 2 behavior). Float r > 0 → cascade-total drawn
-    # from NB(r, μ) via Gamma(r, μ/r)-mixed Poisson, then split across bins
-    # in proportion to the schedule. Lower r ⇒ heavier tail; r → ∞ recovers
-    # Poisson. Calibrate from observed Var/Mean of the conditional non-zero
-    # reply distribution.
     dispersion_r: float | None = None
     seed: int = 1337
 
 
 def _normalize_scores(S: np.ndarray, mode: str) -> np.ndarray:
-    """Compute relative scores S_rel for exposure scaling."""
     if mode == "median":
         ref = float(np.median(S))
     elif mode == "mean":
@@ -113,54 +62,35 @@ def _normalize_scores(S: np.ndarray, mode: str) -> np.ndarray:
 
 
 def _build_schedule(
-    total_exp: np.ndarray,        # (n_seeds,)
-    seed_hours: np.ndarray,       # (n_seeds,) UTC hour-of-day at posting time
+    total_exp: np.ndarray,
+    seed_hours: np.ndarray,
     n_bins: int,
     tau: float,
-    diurnal_weights: np.ndarray,  # (24,) mean-1 weights
+    diurnal_weights: np.ndarray,
     use_circadian: bool,
 ) -> np.ndarray:
-    """Build the (n_seeds, n_bins) exposure schedule matrix.
-
-    For each seed, time-bin t corresponds to UTC hour ``(seed_hour + t) % 24``.
-    Weights are decay × diurnal[that hour]; normalized per-seed to sum to 1
-    before being scaled by ``total_exp``.
-    """
     t = np.arange(n_bins, dtype=np.float64)
-    decay = np.exp(-t / max(tau, 1e-6))                          # (n_bins,)
+    decay = np.exp(-t / max(tau, 1e-6))
 
     if use_circadian:
-        # (n_seeds, n_bins) hour grid
-        seed_h = seed_hours.astype(int)[:, None]                  # (n_seeds, 1)
-        bin_t = t.astype(int)[None, :]                            # (1, n_bins)
-        hour_grid = (seed_h + bin_t) % 24                         # (n_seeds, n_bins)
-        diurnal = diurnal_weights[hour_grid]                      # (n_seeds, n_bins)
+        seed_h = seed_hours.astype(int)[:, None]
+        bin_t = t.astype(int)[None, :]
+        hour_grid = (seed_h + bin_t) % 24
+        diurnal = diurnal_weights[hour_grid]
         weights = decay[None, :] * diurnal
     else:
         weights = np.broadcast_to(decay[None, :], (total_exp.shape[0], n_bins)).copy()
 
-    weights /= weights.sum(axis=1, keepdims=True)                  # per-seed normalize
-    return weights * total_exp[:, None]                            # (n_seeds, n_bins)
+    weights /= weights.sum(axis=1, keepdims=True)
+    return weights * total_exp[:, None]
 
-
-# ---- result ------------------------------------------------------------
 
 @dataclass
 class SimResult:
-    """Output of one simulator run.
-
-    Attributes:
-        per_bin: long-form (cascade_id × t_hour × head) DataFrame.
-        per_cascade: one row per cascade with totals + the seed's score,
-                 head probabilities, and exposure plan.
-        regime: name of the ScoringConfig.regime used.
-    """
     per_bin: pd.DataFrame
     per_cascade: pd.DataFrame
     regime: str
 
-
-# ---- ranker inference --------------------------------------------------
 
 def _model_device(model: nn.Module) -> torch.device:
     return next(model.parameters()).device
@@ -173,7 +103,6 @@ def _seed_probs(
     *,
     batch_size: int = 16_384,
 ) -> dict[str, np.ndarray]:
-    """Run the ranker over the seeds, batched, and return a probabilities dict."""
     X_raw = extract_features(seeds)
     X = scaler.transform(X_raw)
     device = _model_device(ranker)
@@ -189,11 +118,9 @@ def _seed_probs(
     return {k: np.concatenate(v) for k, v in out.items()}
 
 
-# ---- main entry point --------------------------------------------------
-
 def simulate_cascades(
     seeds: pd.DataFrame,
-    user_pool: pd.DataFrame,  # noqa: ARG001 (still not consumed; see Phase 3 limitations)
+    user_pool: pd.DataFrame,
     ranker: nn.Module,
     scaler: FeatureScaler,
     scoring_config: ScoringConfig,
@@ -202,18 +129,6 @@ def simulate_cascades(
     diurnal_weights: np.ndarray | None = None,
     score_multiplier: np.ndarray | None = None,
 ) -> SimResult:
-    """Run the cascade simulator over a batch of seeds under one scoring regime.
-
-    ``diurnal_weights`` is a length-24 array (UTC hour → relative weight,
-    mean ≈ 1). If None and ``sim_config.use_circadian`` is True, falls back
-    to uniform weights.
-
-    ``score_multiplier`` is an optional per-seed multiplicative factor applied
-    to the aggregate score *before* normalization (S ← S × m). Used by the
-    composed content-gate experiments (S = S_form · g^η), where the gate g is
-    computed from seed text outside the engagement-scoring layer. None (the
-    default) leaves all regimes byte-identical to prior behavior.
-    """
     sim_config = sim_config or SimConfig()
     rng = np.random.default_rng(sim_config.seed)
 
@@ -253,19 +168,8 @@ def simulate_cascades(
         tau=sim_config.decay_tau_hours,
         diurnal_weights=np.asarray(diurnal_weights, dtype=np.float64),
         use_circadian=sim_config.use_circadian,
-    )  # (n_seeds, n_bins)
+    )
 
-    # Per-head event sampling. Two paths:
-    #
-    # (a) dispersion_r is None → per-bin Poisson with rate = schedule × p_head.
-    #     Cascade-total = sum of per-bin Poissons = Poisson(total_exp × p_head).
-    #     This is the Phase 2 / first-pass behavior — thin tails.
-    #
-    # (b) dispersion_r is a float > 0 → per-cascade total drawn from
-    #     NB(r, μ) via Gamma(r, μ/r)-mixed Poisson, then split across bins
-    #     in proportion to the schedule. Marginal cascade total is exactly
-    #     NB(r, μ); per-bin counts are conditionally Poisson at proportional
-    #     rates. Heavy tail when r is small.
     n_bins = sim_config.n_time_bins
     counts: dict[str, np.ndarray] = {}
 
@@ -274,31 +178,25 @@ def simulate_cascades(
         r = float(sim_config.dispersion_r)
         if r <= 0:
             raise ValueError(f"dispersion_r must be positive, got {r}")
-        # schedule rows sum to total_exp by construction (see _build_schedule).
-        # Guard against zero-exposure rows when normalizing for the multinomial-
-        # equivalent split.
         denom = total_exp.copy()
-        denom[denom <= 0] = 1.0  # avoid /0 — those rows contribute zero counts anyway
-        schedule_norm = schedule / denom[:, None]                 # (n_seeds, n_bins), rows sum to 1 (or 0 for inactive)
+        denom[denom <= 0] = 1.0
+        schedule_norm = schedule / denom[:, None]
 
     for k in HEAD_NAMES:
         if not use_nb:
-            lam = schedule * probs[k][:, None]                    # (n_seeds, n_bins)
+            lam = schedule * probs[k][:, None]
             counts[k] = rng.poisson(lam).astype(np.int64)
         else:
-            mu_total = total_exp * probs[k]                       # (n_seeds,)
+            mu_total = total_exp * probs[k]
             lambda_total = np.zeros(n_seeds, dtype=np.float64)
             mask = mu_total > 0
             if mask.any():
-                # Gamma(shape=r, scale=μ/r): mean μ, variance μ²/r.
                 lambda_total[mask] = rng.gamma(
                     shape=r, scale=mu_total[mask] / r,
                 )
             lambda_per_bin = lambda_total[:, None] * schedule_norm
             counts[k] = rng.poisson(lambda_per_bin).astype(np.int64)
 
-    # Per-cascade activity gate. Inactive cascades are zeroed across all bins
-    # and all heads, producing structural zeros rather than Poisson zeros.
     if sim_config.activity_pi is not None:
         if not 0.0 <= sim_config.activity_pi <= 1.0:
             raise ValueError(
@@ -310,7 +208,6 @@ def simulate_cascades(
     else:
         is_active = np.ones(n_seeds, dtype=np.int64)
 
-    # Build long-form per_bin.
     cascade_axis = np.repeat(np.arange(n_seeds, dtype=np.int64), n_bins)
     bin_axis_full = np.tile(np.arange(n_bins, dtype=np.int64), n_seeds)
     per_bin = pd.DataFrame({
@@ -319,7 +216,6 @@ def simulate_cascades(
         **{f"n_{k}": counts[k].reshape(-1) for k in HEAD_NAMES},
     })
 
-    # Per-cascade summary.
     totals = {f"n_{k}": counts[k].sum(axis=1) for k in HEAD_NAMES}
     per_cascade = pd.DataFrame({
         "cascade_id": np.arange(n_seeds, dtype=np.int64),

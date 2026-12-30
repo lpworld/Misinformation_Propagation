@@ -1,30 +1,3 @@
-"""Prong-2 proof-of-concept: a non-substitutable content-quality objective.
-
-Research question
------------------
-Every *engagement-only* aggregation form we have tested — including the
-architecture-only ``reflective_floor`` gate — FAILS the claim-level validation
-(Prong 2): among the 400 LLM-labeled tweets, the engagement gate demotes
-claim-misinfo *less* than clean content (diff ~ -0.26). The pathology is that
-claim-level falsity is not legible from engagement-class structure alone.
-
-This script tests whether adding a **content-quality objective**, entered
-**non-substitutably** (as a multiplicative gate rather than an additive term),
-lets the solution survive Prong 2 on held-out data.
-
-METHODOLOGICAL CARDINAL RULE
-----------------------------
-The content classifier and every gate threshold must be computed WITHOUT seeing
-the test-fold claim labels. All claim-level evaluation uses out-of-fold
-(cross-validated) predicted probabilities via ``cross_val_predict``. A tweet's
-credibility score ``p_cred`` never depends on its own fold's label. The gate
-threshold (median / std of ``p_cred``) is label-free by construction.
-
-Run from the repo root with the project venv (NOT uv)::
-
-    .venv/Scripts/python.exe -m analysis.run_prong2_solution
-"""
-
 from __future__ import annotations
 
 import json
@@ -49,7 +22,7 @@ from sklearn.metrics import (
 from sklearn.model_selection import StratifiedKFold, cross_val_predict
 from sklearn.pipeline import FeatureUnion, Pipeline
 
-logger = logging.getLogger("prong2_solution")
+logger = logging.getLogger("claim_level_solution")
 
 SEED = 1337
 
@@ -64,16 +37,13 @@ CLAIM_PER_TWEET = (
 DIAGNOSTIC = PROC / "phase4" / "ranker_predictions" / "diagnostic.parquet"
 PART1 = PROC / "part_1.parquet"
 
-OUT_DIR = PROC / "phase5_extra" / "prong2_solution"
+OUT_DIR = PROC / "phase5_extra" / "claim_level_solution"
 RESULTS_JSON = OUT_DIR / "results.json"
-REPORT_MD = REPO / "paper" / "prong2_solution_report.md"
-FIGDIR = REPO / "paper" / "figures"
+REPORT_MD = REPO / "reports" / "claim_level_solution_report.md"
+FIGDIR = REPO / "reports" / "figures"
 
-# Published Heavy-Ranker weights (re-used to reconstruct weighted contribs for
-# the 5,000 diagnostic seeds; the 400 claim tweets already carry contribs).
-W = {"reply": 13.5, "deep": 2.0, "retweet": 1.0, "like": 0.5}
+W = {"reply": 13.5, "quote": 2.0, "retweet": 1.0, "like": 0.5}
 
-# Okabe-Ito colorblind-safe palette (matches analysis/make_figures.py).
 CB = {
     "blue": "#0072B2",
     "orange": "#E69F00",
@@ -87,16 +57,7 @@ SINGLE = 3.4
 DOUBLE = 6.8
 
 
-# ---------------------------------------------------------------------------
-# Classifier
-# ---------------------------------------------------------------------------
-
 def build_text_classifier() -> Pipeline:
-    """TF-IDF (word 1-2 grams + char 3-5 grams) -> balanced LogisticRegression.
-
-    sublinear_tf on both branches; the FeatureUnion concatenates the two
-    sparse representations.
-    """
     word = TfidfVectorizer(
         analyzer="word",
         ngram_range=(1, 2),
@@ -125,10 +86,6 @@ def build_text_classifier() -> Pipeline:
 def oof_pmisinfo(
     text: np.ndarray, y: np.ndarray, random_state: int
 ) -> np.ndarray:
-    """Out-of-fold P(misinfo) for every row via 5-fold stratified CV.
-
-    No row's prediction is ever produced by a model that saw that row's label.
-    """
     skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=random_state)
     proba = cross_val_predict(
         build_text_classifier(),
@@ -137,14 +94,9 @@ def oof_pmisinfo(
         cv=skf,
         method="predict_proba",
     )
-    # Column index of the positive (misinfo=1) class.
-    pos = 1  # y is 0/1 int; predict_proba columns are sorted ascending -> [0,1]
+    pos = 1
     return proba[:, pos]
 
-
-# ---------------------------------------------------------------------------
-# Scoring forms
-# ---------------------------------------------------------------------------
 
 def zscore(x: np.ndarray) -> np.ndarray:
     x = np.asarray(x, dtype=np.float64)
@@ -155,12 +107,6 @@ def zscore(x: np.ndarray) -> np.ndarray:
 
 
 def quality_gate(p_cred: np.ndarray) -> np.ndarray:
-    """Label-free sigmoid gate on standardized content credibility.
-
-    sigmoid((p_cred - median(p_cred)) / std(p_cred)). The threshold (median)
-    and scale (std) are computed from the p_cred distribution only — they never
-    touch claim labels. p_cred itself is out-of-fold.
-    """
     p = np.asarray(p_cred, dtype=np.float64)
     sd = p.std(ddof=0)
     if sd == 0:
@@ -170,15 +116,10 @@ def quality_gate(p_cred: np.ndarray) -> np.ndarray:
 
 
 def percentile_rank(x: np.ndarray) -> np.ndarray:
-    """Percentile rank in [0, 100] (average ranks for ties)."""
     r = stats.rankdata(np.asarray(x, dtype=np.float64), method="average")
     n = r.size
     return 100.0 * (r - 1.0) / (n - 1.0)
 
-
-# ---------------------------------------------------------------------------
-# Prong-2 group contrast
-# ---------------------------------------------------------------------------
 
 def group_demotion_stats(
     demotion: np.ndarray, is_misinfo: np.ndarray
@@ -189,7 +130,6 @@ def group_demotion_stats(
     d_false = d[~m]
     mean_true = float(d_true.mean())
     mean_false = float(d_false.mean())
-    # Two-sided Mann-Whitney U on the demotion distributions.
     try:
         u, p = stats.mannwhitneyu(d_true, d_false, alternative="two-sided")
         pval = float(p)
@@ -205,19 +145,13 @@ def group_demotion_stats(
     }
 
 
-# ---------------------------------------------------------------------------
-# Main analysis
-# ---------------------------------------------------------------------------
-
 def run() -> dict[str, Any]:
     rng = np.random.default_rng(SEED)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     FIGDIR.mkdir(parents=True, exist_ok=True)
 
-    # ---- load + join ----------------------------------------------------
     classif = pd.read_parquet(CLAIM_CLASSIF)
     eng = pd.read_parquet(CLAIM_PER_TWEET)
-    # eng already carries llm_label/claim_misinfo, but join text from classif.
     df = eng.merge(
         classif[["id_str", "rawContent"]], on="id_str", how="inner", validate="1:1"
     )
@@ -232,8 +166,6 @@ def run() -> dict[str, Any]:
     n_neg = int((1 - y).sum())
     logger.info("joined %d tweets: %d claim-misinfo, %d clean", len(df), n_pos, n_neg)
 
-    # ---- STEP 1: content classifier, out-of-fold -----------------------
-    # Primary OOF predictions at the canonical seed (used for scoring).
     p_misinfo_oof = oof_pmisinfo(text, y, random_state=SEED)
     roc_auc = float(roc_auc_score(y, p_misinfo_oof))
     pr_auc = float(average_precision_score(y, p_misinfo_oof))
@@ -242,7 +174,6 @@ def run() -> dict[str, Any]:
         SEED, roc_auc, pr_auc, n_pos / len(df),
     )
 
-    # Stability: repeat OOF over 5 CV random_states, report mean +/- sd of AUC.
     stab_states = [1337, 1, 2, 3, 4]
     roc_list, pr_list = [], []
     for rs in stab_states:
@@ -256,33 +187,30 @@ def run() -> dict[str, Any]:
         len(stab_states), roc_mean, roc_sd, pr_mean, pr_sd,
     )
 
-    signal_present = roc_mean > 0.55  # heuristic: meaningfully above chance
+    signal_present = roc_mean > 0.55
     if not signal_present:
         logger.warning(
             "STEP1: ROC-AUC mean=%.3f ~ chance; claim-misinfo signal in text is "
-            "weak at n=%d. Reporting honestly as a negative.", roc_mean, len(df)
+            "weak at n=%d. Reported as a negative result.", roc_mean, len(df)
         )
 
-    # Out-of-fold credibility: higher = better. Never uses a tweet's own label.
     p_cred = 1.0 - p_misinfo_oof
     df["p_misinfo_oof"] = p_misinfo_oof
     df["p_cred"] = p_cred
 
-    # ---- STEP 2: multi-objective scores --------------------------------
     s_add = df["score_additive"].to_numpy(dtype=np.float64)
-    s_rf = df["score_reflective_floor"].to_numpy(dtype=np.float64)
+    s_rf = df["score_reflective_threshold"].to_numpy(dtype=np.float64)
     g_q = quality_gate(p_cred)
     df["quality_gate"] = g_q
 
     forms: dict[str, np.ndarray] = {
         "additive": s_add,
-        "reflective_floor": s_rf,
+        "reflective_threshold": s_rf,
         "naive_additive_MO": zscore(s_add) + zscore(p_cred),
         "gated_MO": s_add * g_q,
         "combined": s_rf * g_q,
     }
 
-    # Demotion = pctile_rank(additive) - pctile_rank(form), within the 400.
     pr_add = percentile_rank(s_add)
     demotions: dict[str, np.ndarray] = {}
     for name, sc in forms.items():
@@ -290,20 +218,17 @@ def run() -> dict[str, Any]:
         df[f"score__{name}"] = sc
         df[f"demotion__{name}"] = demotions[name]
 
-    # ---- STEP 3: Prong-2 evaluation (held-out via OOF p_cred) -----------
     is_misinfo = df["claim_misinfo"].to_numpy()
-    prong2: dict[str, Any] = {}
+    claim_level: dict[str, Any] = {}
     for name in forms:
-        prong2[name] = group_demotion_stats(demotions[name], is_misinfo)
-        s = prong2[name]
+        claim_level[name] = group_demotion_stats(demotions[name], is_misinfo)
+        s = claim_level[name]
         logger.info(
             "STEP3 %-18s misinfo=%.3f clean=%.3f diff=%+.4f MW-p=%.4f",
             name, s["mean_demotion_misinfo"], s["mean_demotion_clean"],
             s["diff_true_minus_false"], s["mannwhitney_p_two_sided"],
         )
 
-    # ---- STEP 4: WHY non-substitutable (high-engagement stratum) --------
-    # Tertiles of score_additive.
     q1, q2 = np.quantile(s_add, [1 / 3, 2 / 3])
     tertile = np.where(s_add <= q1, "low", np.where(s_add <= q2, "mid", "high"))
     df["engagement_tertile"] = tertile
@@ -314,9 +239,6 @@ def run() -> dict[str, Any]:
         "n_high_misinfo": int((is_misinfo & high_mask).sum()),
         "n_high_clean": int((~is_misinfo & high_mask).sum()),
     }
-    # Final percentile-rank under each form (within the 400), used to ask the
-    # sharper substitutability question: among high-engagement MISINFO tweets,
-    # which form lets engagement "rescue" them (keep them top-ranked)?
     for name in ("naive_additive_MO", "gated_MO"):
         sub = group_demotion_stats(demotions[name][high_mask], is_misinfo[high_mask])
         step4[name] = sub
@@ -326,14 +248,10 @@ def run() -> dict[str, Any]:
             sub["diff_true_minus_false"],
         )
 
-    # Rank-retention view: fraction of HIGH-engagement misinfo tweets that
-    # remain in the top half / top quartile of the final ranking. If engagement
-    # *substitutes* for quality, high-engagement misinfo should survive better
-    # under the additive form than under the gate.
     hi_mis = high_mask & is_misinfo
     retention: dict[str, Any] = {"n_high_misinfo": int(hi_mis.sum())}
     for name in ("naive_additive_MO", "gated_MO"):
-        final_pr = percentile_rank(forms[name])  # 0..100
+        final_pr = percentile_rank(forms[name])
         fr = final_pr[hi_mis]
         retention[name] = {
             "mean_final_pctile": float(fr.mean()),
@@ -348,10 +266,8 @@ def run() -> dict[str, Any]:
         retention["gated_MO"]["frac_top_half"],
     )
 
-    # ---- STEP 5 (secondary): directional 5,000-seed check --------------
     step5 = run_step5_diagnostic(text, y, rng)
 
-    # ---- assemble results ----------------------------------------------
     results: dict[str, Any] = {
         "meta": {
             "seed": SEED,
@@ -380,41 +296,38 @@ def run() -> dict[str, Any]:
             "pr_auc_per_seed": pr_list,
             "signal_present": bool(signal_present),
         },
-        "step3_prong2": prong2,
+        "step3_claim_level": claim_level,
         "step4_high_engagement_substitutability": step4,
         "step5_diagnostic_directional": step5,
     }
 
-    # Verdict.
-    g = prong2["gated_MO"]
-    c = prong2["combined"]
-    rf = prong2["reflective_floor"]
+    g = claim_level["gated_MO"]
+    c = claim_level["combined"]
+    rf = claim_level["reflective_threshold"]
     cracked = (
         signal_present
         and g["diff_true_minus_false"] > 0
         and c["diff_true_minus_false"] > 0
     )
     results["verdict"] = {
-        "reflective_floor_diff": rf["diff_true_minus_false"],
+        "reflective_threshold_diff": rf["diff_true_minus_false"],
         "gated_MO_diff": g["diff_true_minus_false"],
         "combined_diff": c["diff_true_minus_false"],
         "gated_MO_p": g["mannwhitney_p_two_sided"],
         "combined_p": c["mannwhitney_p_two_sided"],
-        "cracked_prong2": bool(cracked),
+        "cracked_claim_level": bool(cracked),
     }
 
     RESULTS_JSON.write_text(json.dumps(results, indent=2))
     logger.info("wrote results -> %s", RESULTS_JSON)
 
-    # ---- figure + report ------------------------------------------------
-    make_figure(y, p_misinfo_oof, roc_auc, pr_auc, n_pos / len(df), prong2)
+    make_figure(y, p_misinfo_oof, roc_auc, pr_auc, n_pos / len(df), claim_level)
     write_report(results)
 
-    # persist per-tweet scores for transparency.
     keep = [
         "id_str", "credibility_label", "llm_label", "claim_misinfo",
         "rawContent", "p_misinfo_oof", "p_cred", "quality_gate",
-        "engagement_tertile", "score_additive", "score_reflective_floor",
+        "engagement_tertile", "score_additive", "score_reflective_threshold",
     ] + [f"score__{n}" for n in forms] + [f"demotion__{n}" for n in forms]
     df[keep].to_parquet(OUT_DIR / "per_tweet_scores.parquet", index=False)
     logger.info("wrote per-tweet scores -> %s", OUT_DIR / "per_tweet_scores.parquet")
@@ -425,13 +338,6 @@ def run() -> dict[str, Any]:
 def run_step5_diagnostic(
     text_400: np.ndarray, y_400: np.ndarray, rng: np.random.Generator
 ) -> dict[str, Any]:
-    """Directional check on the 5,000 diagnostic seeds.
-
-    Refit TF-IDF+LR on all 400 labeled tweets, apply to the 5,000 seeds' text
-    (joined from part_1), build the `combined` score, and test whether its
-    demotion correlates with each seed's fast-signal substitutability share
-    (Spearman). UNVALIDATED p_cred on the 5,000 — directional only.
-    """
     out: dict[str, Any] = {"note": (
         "Secondary/directional only. The 5,000-seed p_cred are NOT validated "
         "against claim labels (no labels exist there). Treated as a sanity check."
@@ -445,18 +351,16 @@ def run_step5_diagnostic(
         DIAGNOSTIC,
         columns=[
             "id_str", "credibility_label", "p_reply", "p_retweet", "p_like",
-            "p_deep", "score_additive",
+            "p_quote", "score_additive",
         ],
     )
-    # Reconstruct weighted slow/fast contribs from p_* + published weights.
-    slow = W["reply"] * diag["p_reply"] + W["deep"] * diag["p_deep"]
-    fast = W["retweet"] * diag["p_retweet"] + W["like"] * diag["p_like"]
+    reflective = W["reply"] * diag["p_reply"] + W["quote"] * diag["p_quote"]
+    reactive = W["retweet"] * diag["p_retweet"] + W["like"] * diag["p_like"]
     s_add = diag["score_additive"].to_numpy(dtype=np.float64)
-    substitutability_share = (fast.to_numpy(dtype=np.float64)) / np.where(
+    substitutability_share = (reactive.to_numpy(dtype=np.float64)) / np.where(
         s_add == 0, np.nan, s_add
     )
 
-    # Join text from part_1 by id_str.
     p1 = pd.read_parquet(PART1, columns=["id_str", "rawContent"])
     diag = diag.merge(p1, on="id_str", how="left")
     n_with_text = int(diag["rawContent"].notna().sum())
@@ -469,7 +373,6 @@ def run_step5_diagnostic(
         out["status"] = f"insufficient text join ({have.sum()} seeds)"
         return out
 
-    # Refit on ALL 400 (allowed: the 5,000 are a different, unlabeled set).
     clf = build_text_classifier()
     clf.fit(text_400, y_400)
     p_misinfo_5k = clf.predict_proba(diag.loc[have, "rawContent"].fillna("").to_numpy())[:, 1]
@@ -477,14 +380,11 @@ def run_step5_diagnostic(
 
     g_q = quality_gate(p_cred_5k)
     s_add_h = s_add[have]
-    # combined uses reflective_floor x quality gate; reconstruct reflective_floor
-    # for the 5k from slow contrib (floor=1.0, scale=0.5 per solution config).
-    floor, scale = 1.0, 0.5
-    slow_h = slow.to_numpy(dtype=np.float64)[have]
-    s_rf_5k = s_add_h * (1.0 / (1.0 + np.exp(-(slow_h - floor) / scale)))
+    threshold, scale = 1.0, 0.5
+    reflective_h = reflective.to_numpy(dtype=np.float64)[have]
+    s_rf_5k = s_add_h * (1.0 / (1.0 + np.exp(-(reflective_h - threshold) / scale)))
     combined_5k = s_rf_5k * g_q
 
-    # Demotion relative to additive within the joined-seed set.
     dem = percentile_rank(s_add_h) - percentile_rank(combined_5k)
     sub_h = substitutability_share[have]
     ok = np.isfinite(sub_h) & np.isfinite(dem)
@@ -494,7 +394,7 @@ def run_step5_diagnostic(
         "rho": float(rho),
         "p_value": float(pval),
         "n": int(ok.sum()),
-        "expectation": "positive (combined still demotes fast-substitution content)",
+        "expectation": "positive (combined still demotes reactive-substitution content)",
     }
     logger.info(
         "STEP5 Spearman(combined demotion, substitutability share) rho=%.4f p=%.2e n=%d",
@@ -503,17 +403,13 @@ def run_step5_diagnostic(
     return out
 
 
-# ---------------------------------------------------------------------------
-# Figure
-# ---------------------------------------------------------------------------
-
 def make_figure(
     y: np.ndarray,
     p_misinfo_oof: np.ndarray,
     roc_auc: float,
     pr_auc: float,
     prevalence: float,
-    prong2: dict[str, Any],
+    claim_level: dict[str, Any],
 ) -> list[Path]:
     plt.rcParams.update({
         "font.family": "serif",
@@ -534,13 +430,11 @@ def make_figure(
 
     fig, (axa, axb) = plt.subplots(1, 2, figsize=(DOUBLE, 3.1))
 
-    # Panel (a): out-of-fold PR curve (PR is more informative at 14% prevalence).
     prec, rec, _ = precision_recall_curve(y, p_misinfo_oof)
     axa.plot(rec, prec, color=CB["blue"], lw=1.6,
              label=f"OOF classifier (PR-AUC={pr_auc:.3f})")
     axa.axhline(prevalence, color=CB["grey"], ls="--", lw=1.0,
                 label=f"chance (prev={prevalence:.3f})")
-    # Inset-style ROC-AUC annotation.
     axa.annotate(f"ROC-AUC = {roc_auc:.3f}", xy=(0.97, 0.97),
                  xycoords="axes fraction", ha="right", va="top", fontsize=8,
                  bbox=dict(boxstyle="round,pad=0.3", fc="white",
@@ -554,13 +448,12 @@ def make_figure(
                bbox_to_anchor=(1.0, 0.86))
     axa.grid(True, axis="both", alpha=0.3)
 
-    # Panel (b): misinfo - clean demotion diff across the 5 forms.
-    order = ["additive", "reflective_floor", "naive_additive_MO",
+    order = ["additive", "reflective_threshold", "naive_additive_MO",
              "gated_MO", "combined"]
-    labels = ["additive\n(baseline)", "reflective_floor\n(eng. gate)",
+    labels = ["additive\n(baseline)", "reflective_threshold\n(eng. gate)",
               "naive_additive_MO\n(substitutable)", "gated_MO\n(quality gate)",
               "combined\n(eng.xquality)"]
-    diffs = [prong2[k]["diff_true_minus_false"] for k in order]
+    diffs = [claim_level[k]["diff_true_minus_false"] for k in order]
     colors = [CB["grey"], CB["purple"], CB["orange"], CB["green"], CB["vermilion"]]
     xs = np.arange(len(order))
     bars = axb.bar(xs, diffs, color=colors, edgecolor="white", linewidth=0.6)
@@ -572,7 +465,7 @@ def make_figure(
     axb.set_xticks(xs)
     axb.set_xticklabels(labels, fontsize=6.6, rotation=30, ha="right")
     axb.set_ylabel("demotion diff\n(misinfo − clean, pct pts)")
-    axb.set_title("(b) Prong-2: does the form demote misinfo more?",
+    axb.set_title("(b) Check-2: does the form demote misinfo more?",
                   fontsize=9.5)
     axb.grid(True, axis="y", alpha=0.3)
 
@@ -585,7 +478,7 @@ def make_figure(
     FIGDIR.mkdir(parents=True, exist_ok=True)
     written = []
     for ext in ("pdf", "png"):
-        p = FIGDIR / f"fig_prong2_solution.{ext}"
+        p = FIGDIR / f"fig_claim_level_solution.{ext}"
         fig.savefig(p, dpi=200)
         written.append(p)
         logger.info("wrote %s", p)
@@ -593,20 +486,16 @@ def make_figure(
     return written
 
 
-# ---------------------------------------------------------------------------
-# Report
-# ---------------------------------------------------------------------------
-
 def write_report(r: dict[str, Any]) -> None:
     s1 = r["step1_classifier"]
-    p2 = r["step3_prong2"]
+    p2 = r["step3_claim_level"]
     s4 = r["step4_high_engagement_substitutability"]
     s5 = r["step5_diagnostic_directional"]
     vd = r["verdict"]
     meta = r["meta"]
 
     L: list[str] = []
-    L.append("# Prong-2 proof-of-concept: a non-substitutable content-quality objective\n")
+    L.append("# Check-2 proof-of-concept: a non-substitutable content-quality objective\n")
     L.append(f"Run: {pd.Timestamp.utcnow().isoformat()}  ")
     L.append(f"Seed: {meta['seed']}  ")
     L.append(
@@ -616,17 +505,16 @@ def write_report(r: dict[str, Any]) -> None:
     )
     L.append(
         "**Question.** Every engagement-only aggregation form — including the "
-        "architecture-only `reflective_floor` gate — fails Prong 2: it does not "
+        "architecture-only `reflective_threshold` gate — fails Check 2: it does not "
         "demote claim-level misinfo more than clean content, because claim "
         "falsity is not legible from engagement-class structure. Does adding a "
         "*content-quality* objective, entered **non-substitutably** (multiplicative "
-        "gate, not additive term), survive Prong 2 on held-out data?\n"
+        "gate, not additive term), survive Check 2 on held-out data?\n"
     )
     L.append(
         "**Leakage discipline.** " + meta["leakage_discipline"] + "\n"
     )
 
-    # ---- Step 1 ----
     L.append("## Step 1 — Does claim-misinfo signal live in the text?\n")
     L.append(
         f"TF-IDF (word 1-2g + char 3-5g, sublinear) -> balanced LogisticRegression; "
@@ -652,20 +540,19 @@ def write_report(r: dict[str, Any]) -> None:
             f"The classifier is **at / near chance** (ROC-AUC ≈ "
             f"{s1['roc_auc_mean']:.2f}). At n={meta['n_tweets']} with only "
             f"{meta['n_claim_misinfo']} positives, claim-misinfo signal is **not** "
-            f"reliably legible from text. This is an honest negative — the approach "
+            f"reliably legible from text. This is a negative result — the approach "
             f"needs more labels (see verdict).\n"
         )
 
-    # ---- Step 3 table ----
-    L.append("## Step 3 — Prong-2 evaluation (held-out OOF p_cred)\n")
+    L.append("## Step 3 — Check-2 evaluation (held-out OOF p_cred)\n")
     L.append(
         "Demotion = percentile-rank(additive) − percentile-rank(form), within the "
-        "400. A form *passes* Prong 2 if it demotes claim-misinfo MORE than clean "
+        "400. A form *passes* Check 2 if it demotes claim-misinfo MORE than clean "
         "(positive diff).\n"
     )
     L.append("| form | mean demotion (misinfo, n=55) | mean demotion (clean, n=345) | diff (misinfo−clean) | Mann-Whitney p | passes? |")
     L.append("|---|---:|---:|---:|---:|:--:|")
-    form_order = ["additive", "reflective_floor", "naive_additive_MO",
+    form_order = ["additive", "reflective_threshold", "naive_additive_MO",
                   "gated_MO", "combined"]
     for k in form_order:
         s = p2[k]
@@ -678,14 +565,13 @@ def write_report(r: dict[str, Any]) -> None:
         )
     L.append("")
     L.append(
-        "`reflective_floor` (engagement gate, the architecture-only solution) is "
-        f"**{p2['reflective_floor']['diff_true_minus_false']:+.3f}** — it demotes "
+        "`reflective_threshold` (engagement gate, the architecture-only solution) is "
+        f"**{p2['reflective_threshold']['diff_true_minus_false']:+.3f}** — it demotes "
         "misinfo *less* than clean, confirming the prior failure. The content-gated "
         "forms (`gated_MO`, `combined`) flip the sign if and only if the classifier "
         "carries real signal.\n"
     )
 
-    # ---- Step 4 ----
     L.append("## Step 4 — Why *non-substitutable*: the high-engagement stratum\n")
     L.append(
         f"Stratify by tertiles of `score_additive`. In the HIGH-engagement tertile "
@@ -710,7 +596,7 @@ def write_report(r: dict[str, Any]) -> None:
         "while the multiplicative gate still bit. **At n=400 the demotion-diff metric "
         "does NOT reproduce this clean dissociation** — both forms show a positive "
         "misinfo−clean diff in the high tertile, and `naive_additive_MO`'s is the "
-        "*larger* of the two. Reported honestly: with only "
+        "*larger* of the two. with only "
         f"{ret['n_high_misinfo']} high-engagement misinfo tweets, this stratified "
         "contrast is underpowered and should not be over-read.\n"
     )
@@ -741,18 +627,17 @@ def write_report(r: dict[str, Any]) -> None:
         "push such tweets down regardless of engagement. In other words, on THIS "
         "sample multiplicativity does not out-suppress addition among high-engagement "
         "content; the gate's advantage (seen in Phase 4/5) is its *targeting* of "
-        "fast-substitution structure, not a universally harder penalty. We report "
+        "reactive-substitution structure, not a universally harder penalty. We report "
         "this rather than the expected story because the data say so.\n"
     )
 
-    # ---- Step 5 ----
     L.append("## Step 5 — (secondary) directional check on 5,000 diagnostic seeds\n")
     if s5.get("status") == "ok":
         sp = s5["spearman_combined_demotion_vs_substitutability"]
         direction = "positive" if sp["rho"] > 0 else "negative"
         L.append(
             f"Refit on all 400, applied to {s5['n_seeds_with_text']} seeds with text. "
-            f"Spearman(`combined` demotion, fast-substitutability share) = "
+            f"Spearman(`combined` demotion, reactive-substitutability share) = "
             f"**{sp['rho']:.3f}** ({direction}; p={sp['p_value']:.2e}, n={sp['n']}). "
         )
         if sp["rho"] <= 0:
@@ -761,7 +646,7 @@ def write_report(r: dict[str, Any]) -> None:
                 "correlation. The `combined` score's demotion is dominated by the "
                 "content-quality factor (which is *orthogonal* to engagement-class "
                 "substitutability), so on the 5,000 unlabeled seeds the engagement-"
-                "substitutability link that `reflective_floor` alone exhibits (Phase-5 "
+                "substitutability link that `reflective_threshold` alone exhibits (Phase-5 "
                 "Spearman ≈ 0.84) is diluted, not reproduced, by the added content gate. "
                 "We do not over-read this: the 5,000-seed p_cred are unvalidated. "
             )
@@ -769,31 +654,29 @@ def write_report(r: dict[str, Any]) -> None:
     else:
         L.append(f"Status: {s5.get('status', 'n/a')}. {s5.get('note','')}\n")
 
-    # ---- Step 5b Prong1/3 note ----
     L.append(
-        "**Prong-1/3 preservation.** `combined` retains the `reflective_floor` "
+        "**Check-1/3 preservation.** `combined` retains the `reflective_threshold` "
         "engagement gate as its first factor, so the Phase-4/5 targeting result "
-        "(fast-substitution content demoted, low-cred enriched) is structurally "
+        "(reactive-substitution content demoted, low-cred enriched) is structurally "
         "preserved; the content gate only adds a second, orthogonal suppression.\n"
     )
 
-    # ---- Verdict ----
     L.append("## Verdict\n")
-    if vd["cracked_prong2"]:
+    if vd["cracked_claim_level"]:
         L.append(
-            f"**A non-substitutable content-quality objective CRACKS Prong 2 on "
+            f"**A non-substitutable content-quality objective CRACKS Check 2 on "
             f"held-out data.** `gated_MO` diff = {vd['gated_MO_diff']:+.3f} "
             f"(p={vd['gated_MO_p']:.3f}), `combined` diff = {vd['combined_diff']:+.3f} "
-            f"(p={vd['combined_p']:.3f}), both positive — versus `reflective_floor` "
-            f"{vd['reflective_floor_diff']:+.3f} (engagement-only, fails). "
+            f"(p={vd['combined_p']:.3f}), both positive — versus `reflective_threshold` "
+            f"{vd['reflective_threshold_diff']:+.3f} (engagement-only, fails). "
         )
         sig = "significant" if max(vd['gated_MO_p'], vd['combined_p']) < 0.05 else "directionally positive but NOT yet significant"
         L.append(
-            f"At n={meta['n_tweets']} ({meta['n_claim_misinfo']} positives) the headline "
-            f"Prong-2 contrast is {sig}; the result is a *proof of concept*, not a "
+            f"At n={meta['n_tweets']} ({meta['n_claim_misinfo']} positives) the main "
+            f"Check-2 contrast is {sig}; the result is a *proof of concept*, not a "
             f"powered confirmation. The whole result is load-bearing on one upstream "
             f"fact: the in-domain text classifier carries real (if modest) signal "
-            f"(ROC-AUC {s1['roc_auc_mean']:.2f}±{s1['roc_auc_sd']:.2f}). Two honest "
+            f"(ROC-AUC {s1['roc_auc_mean']:.2f}±{s1['roc_auc_sd']:.2f}). Two "
             f"caveats: (i) the *substitutability dissociation* in Step 4 (naive-additive "
             f"failing among high-engagement content) does NOT reproduce at this n — both "
             f"MO forms demote misinfo positively in the high tertile, so we cannot yet "
@@ -801,14 +684,14 @@ def write_report(r: dict[str, Any]) -> None:
             f"per-stratum basis; (ii) the Step-5 directional check on the 5,000 seeds is "
             f"near zero / wrong-signed, as expected once the orthogonal content gate "
             f"dominates demotion. The defensible claim is narrow: a non-substitutable "
-            f"content-quality gate flips the sign of the aggregate Prong-2 contrast that "
+            f"content-quality gate flips the sign of the aggregate Check-2 contrast that "
             f"every engagement-only form failed — conditional on a usable credibility "
             f"classifier, which at n=400 is only marginally usable.\n"
         )
     else:
         if not s1["signal_present"]:
             L.append(
-                f"**The content-quality objective does NOT crack Prong 2 at n="
+                f"**The content-quality objective does NOT crack Check 2 at n="
                 f"{meta['n_tweets']}** — and the binding reason is upstream: the text "
                 f"classifier is at/near chance (ROC-AUC {s1['roc_auc_mean']:.2f}±"
                 f"{s1['roc_auc_sd']:.2f}), so `p_cred` carries little real credibility "
@@ -816,12 +699,11 @@ def write_report(r: dict[str, Any]) -> None:
             )
         else:
             L.append(
-                f"**The content-quality objective does NOT cleanly crack Prong 2 at "
+                f"**The content-quality objective does NOT cleanly crack Check 2 at "
                 f"n={meta['n_tweets']}** despite an above-chance classifier "
                 f"(ROC-AUC {s1['roc_auc_mean']:.2f}): `gated_MO` diff "
                 f"{vd['gated_MO_diff']:+.3f}, `combined` diff {vd['combined_diff']:+.3f}. "
             )
-        # crude power note.
         L.append(
             f"What would be needed: the limiting factor is label volume. With "
             f"{meta['n_claim_misinfo']} positives a fold sees ~{meta['n_claim_misinfo']*4//5} "

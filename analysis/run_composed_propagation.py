@@ -1,49 +1,3 @@
-"""Prong-3 simulation of the composed score: does the bounded content gate
-survive the full cascade simulator?
-
-The dual-lever frontier (``analysis/run_dual_lever_frontier.py``) established
-at the *rank* level that a bounded content-credibility gate composed onto the
-reflective floor — S = S_rf · g^η — passes the claim-level check (Prong 2) at
-η ≈ 0.15 while retaining the architectural targeting (Prong 1). What it did
-NOT establish is the system-level question: when the composed score actually
-drives the cascade simulator, does the architectural gap-closure (Prong 3,
-the Phase-4/5 result) survive the composition?
-
-This driver answers that by re-running the exact Phase-4 harness (same data,
-labels, ranker, calibration, seeds, replicate structure) with five regimes:
-
-- ``additive``           — production-style baseline.
-- ``reflective_floor``   — architecture-only headline (floor=1.0, scale=0.5).
-- ``composed_eta015``    — reflective_floor × g^0.15 (the frontier knee).
-- ``composed_eta100``    — reflective_floor × g^1.0 (unbounded endpoint).
-- ``composed_tail010``   — reflective_floor × min(1, g/g_(0.10)) (tail-only).
-
-Content gate g: the run_prong2_solution text classifier fit on all 400
-claim-labeled tweets, applied to each seed's ``rawContent``;
-g = quality_gate(1 − P(misinfo)) with label-free thresholds computed on the
-seed distribution itself. Identical recipe (and identical caveat — seed-level
-p_cred is unvalidated against claim labels) to the frontier's 5,000-seed step.
-
-The gate enters the simulator via the ``score_multiplier`` pass-through added
-to ``simulation.cascade.simulate_cascades`` — the engagement-scoring layer is
-untouched; the gate is a per-seed multiplicative factor on the aggregate
-score, exactly the deployment shape described in the manuscript.
-
-Anchor: the ``reflective_floor`` audience_reach contrast vs ``additive`` must
-reproduce the known Phase-5 value ≈ −37.8 (±3). If it does not, STOP.
-
-Run (Windows, repo root, project venv — NOT uv)::
-
-    .venv/Scripts/python.exe -m analysis.run_composed_prong3
-
-Outputs:
-
-* ``data/processed/phase5_extra/composed_prong3/results.json``
-* ``data/processed/phase5_extra/composed_prong3/per_cascade.parquet``
-* ``paper/composed_prong3_report.md``
-* ``paper/figures/fig_composed_prong3.pdf`` / ``.png``
-"""
-
 from __future__ import annotations
 
 import json
@@ -61,8 +15,8 @@ import pandas as pd
 from analysis.hypothesis import HIGH, LOW, run_stage2
 from analysis.labeling import add_labels
 from analysis.run_phase4 import _load_config, _stratified_label_seeds
-from analysis.run_dual_lever_frontier import load_claims, tail_gate, tempered_gate
-from analysis.run_prong2_solution import (
+from analysis.run_content_gate_frontier import load_claims, tail_gate, tempered_gate
+from analysis.run_claim_level_solution import (
     CB,
     DOUBLE,
     SEED,
@@ -77,43 +31,36 @@ from simulation.cascade import SimConfig, fit_diurnal_weights
 from simulation.cascade import _seed_probs as _seed_probs_internal
 from simulation.users import sample_users
 
-logger = logging.getLogger("composed_prong3")
+logger = logging.getLogger("composed_propagation")
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / "configs" / "experiment_phase4.yaml"
-OUT_DIR = ROOT / "data" / "processed" / "phase5_extra" / "composed_prong3"
+OUT_DIR = ROOT / "data" / "processed" / "phase5_extra" / "composed_propagation"
 RESULTS_JSON = OUT_DIR / "results.json"
-REPORT_MD = ROOT / "paper" / "composed_prong3_report.md"
-FIGDIR = ROOT / "paper" / "figures"
+REPORT_MD = ROOT / "reports" / "composed_propagation_report.md"
+FIGDIR = ROOT / "reports" / "figures"
 
-# Pre-specified composed variants — fixed before the simulator runs. The η
-# values are the frontier's recommended knee (0.15), the unbounded endpoint
-# (1.0), and the tail-only flag quantile (0.10). No other cells are run; this
-# is a confirmation of the frontier's recommendation at the system level, not
-# a second search.
 ETA_KNEE = 0.15
 ETA_FULL = 1.0
 TAIL_Q = 0.10
-FLOOR, SCALE = 1.0, 0.5
+THRESHOLD, SCALE = 1.0, 0.5
 
-N_REPLICATES = 100   # matches Phase 4
-N_BOOTSTRAP = 1000   # matches Phase 4
+N_REPLICATES = 100
+N_BOOTSTRAP = 1000
 
-# Correctness anchor (Phase-5 known value for reflective_floor vs additive
-# on audience_reach; see paper/operating_curve_report.md).
 ANCHOR_TARGET = -37.8
 ANCHOR_TOL = 3.0
 
 REGIME_ORDER = (
     "additive",
-    "reflective_floor",
+    "reflective_threshold",
     "composed_eta015",
     "composed_eta100",
     "composed_tail010",
 )
 REGIME_LABELS = {
     "additive": "additive (baseline)",
-    "reflective_floor": "reflective floor (η=0)",
+    "reflective_threshold": "reflective threshold (η=0)",
     "composed_eta015": f"composed η={ETA_KNEE:g}",
     "composed_eta100": f"composed η={ETA_FULL:g}",
     "composed_tail010": f"composed tail q={TAIL_Q:g}",
@@ -121,13 +68,6 @@ REGIME_LABELS = {
 
 
 def build_seed_gate(seeds: pd.DataFrame) -> tuple[np.ndarray, dict[str, Any]]:
-    """Content gate g for every simulation seed.
-
-    Classifier fit on all 400 claim-labeled tweets (allowed: the seeds carry
-    no claim labels, so nothing leaks), applied to seed ``rawContent``;
-    g = quality_gate(1 − P(misinfo)) with label-free thresholds (median/std)
-    from the seed distribution itself.
-    """
     claims = load_claims()
     text400 = claims["rawContent"].fillna("").to_numpy()
     y400 = claims["claim_misinfo"].to_numpy().astype(int)
@@ -155,8 +95,6 @@ def build_seed_gate(seeds: pd.DataFrame) -> tuple[np.ndarray, dict[str, Any]]:
 
 
 def reach_table(pc: pd.DataFrame) -> pd.DataFrame:
-    """Per-regime mean audience_reach (= total_exposures) by credibility class,
-    plus reductions vs the additive baseline — the operating-curve quantities."""
     m = (
         pc.groupby(["regime", "credibility_label"])["total_exposures"]
         .mean()
@@ -183,7 +121,6 @@ def run() -> dict[str, Any]:
     seed = int(cfg["random_seed"])
     assert seed == SEED, "config seed must match the project seed (1337)"
 
-    # ---- Phase-4 setup, verbatim ---------------------------------------
     df = pd.read_parquet(ROOT / cfg["data"]["part_parquet"])
     df = add_labels(
         df,
@@ -218,17 +155,15 @@ def run() -> dict[str, Any]:
         seed=seed,
     )
 
-    # ---- content gate ---------------------------------------------------
     g, gate_meta = build_seed_gate(seeds)
 
-    # ---- regimes + per-seed multipliers ----------------------------------
     base_w = dict(PUBLISHED_WEIGHTS)
     rf = ScoringConfig(
-        regime="reflective_floor", weights=base_w, floor=FLOOR, floor_scale=SCALE
+        regime="reflective_threshold", weights=base_w, threshold=THRESHOLD, threshold_scale=SCALE
     )
     scoring_configs = {
         "additive": ScoringConfig(regime="additive", weights=base_w),
-        "reflective_floor": rf,
+        "reflective_threshold": rf,
         "composed_eta015": rf,
         "composed_eta100": rf,
         "composed_tail010": rf,
@@ -256,7 +191,6 @@ def run() -> dict[str, Any]:
     )
     pc.to_parquet(OUT_DIR / "per_cascade.parquet", index=False)
 
-    # ---- Stage-2 contrasts: vs additive and vs reflective_floor ----------
     regimes = tuple(REGIME_ORDER)
     stage2_add = run_stage2(
         per_cascade=pc, per_bin=ablation.per_bin, regimes=regimes,
@@ -264,21 +198,19 @@ def run() -> dict[str, Any]:
     )
     stage2_rf = run_stage2(
         per_cascade=pc, per_bin=ablation.per_bin, regimes=regimes,
-        baseline_regime="reflective_floor", n_bootstrap=N_BOOTSTRAP,
+        baseline_regime="reflective_threshold", n_bootstrap=N_BOOTSTRAP,
         bootstrap_seed=seed,
     )
 
-    # ---- anchor check -----------------------------------------------------
-    anchor = stage2_add["bootstrap_contrasts"]["audience_reach"]["reflective_floor"]
+    anchor = stage2_add["bootstrap_contrasts"]["exposure"]["reflective_threshold"]
     anchor_ok = abs(anchor.diff_point - ANCHOR_TARGET) <= ANCHOR_TOL
     logger.info(
-        "ANCHOR: reflective_floor audience_reach contrast = %0.3f (target %0.1f ± %0.1f) → %s",
+        "ANCHOR: reflective_threshold exposure contrast = %0.3f (target %0.1f ± %0.1f) → %s",
         anchor.diff_point, ANCHOR_TARGET, ANCHOR_TOL, "OK" if anchor_ok else "FAIL",
     )
     if not anchor_ok:
         logger.error("Anchor failed — results below are suspect. Debug before use.")
 
-    # ---- operating-curve-style table --------------------------------------
     reach = reach_table(pc)
 
     results: dict[str, Any] = {
@@ -289,8 +221,8 @@ def run() -> dict[str, Any]:
             "eta_knee": ETA_KNEE,
             "eta_full": ETA_FULL,
             "tail_q": TAIL_Q,
-            "floor": FLOOR,
-            "floor_scale": SCALE,
+            "threshold": THRESHOLD,
+            "threshold_scale": SCALE,
             "calibration": asdict(calib),
             "gate": gate_meta,
             "anchor": {
@@ -312,7 +244,7 @@ def run() -> dict[str, Any]:
             metric: {r: asdict(c) for r, c in regime_c.items()}
             for metric, regime_c in stage2_add["bootstrap_contrasts"].items()
         },
-        "contrasts_vs_reflective_floor": {
+        "contrasts_vs_reflective_threshold": {
             metric: {r: asdict(c) for r, c in regime_c.items()}
             for metric, regime_c in stage2_rf["bootstrap_contrasts"].items()
         },
@@ -333,9 +265,7 @@ def run() -> dict[str, Any]:
 
 
 def make_figure(results: dict[str, Any]) -> None:
-    """Two panels: (a) audience-reach cred gap per regime with bootstrap CI;
-    (b) low/high reach reduction vs additive (selectivity view)."""
-    gaps = results["gaps"]["audience_reach"]
+    gaps = results["gaps"]["exposure"]
     reach = {r["regime"]: r for r in results["reach_table"]}
     regs = list(REGIME_ORDER)
     labels = [REGIME_LABELS[r] for r in regs]
@@ -352,7 +282,7 @@ def make_figure(results: dict[str, Any]) -> None:
     ax.axhline(0, color="black", linewidth=0.8)
     ax.set_xticks(x)
     ax.set_xticklabels(labels, rotation=20, ha="right", fontsize=7)
-    ax.set_ylabel("audience-reach gap (low − high)", fontsize=8)
+    ax.set_ylabel("exposure gap (low − high)", fontsize=8)
     ax.set_title("(a) credibility gap by regime", fontsize=8.5)
     ax.tick_params(labelsize=7)
 
@@ -373,29 +303,29 @@ def make_figure(results: dict[str, Any]) -> None:
     ax.tick_params(labelsize=7)
 
     fig.tight_layout()
-    fig.savefig(FIGDIR / "fig_composed_prong3.pdf", bbox_inches="tight")
-    fig.savefig(FIGDIR / "fig_composed_prong3.png", dpi=200, bbox_inches="tight")
+    fig.savefig(FIGDIR / "fig_composed_propagation.pdf", bbox_inches="tight")
+    fig.savefig(FIGDIR / "fig_composed_propagation.png", dpi=200, bbox_inches="tight")
     plt.close(fig)
-    logger.info("wrote figure fig_composed_prong3.{pdf,png}")
+    logger.info("wrote figure fig_composed_propagation.{pdf,png}")
 
 
 def write_report(results: dict[str, Any]) -> None:
     meta = results["meta"]
     L: list[str] = []
-    L.append("# Composed-score Prong 3: the bounded content gate in the full simulator\n")
+    L.append("# Composed-score Check 3: the bounded content gate in the full simulator\n")
     L.append(f"Run: {pd.Timestamp.utcnow().isoformat()}  ")
     L.append(f"Seed: {meta['seed']} | n_replicates={meta['n_replicates']} | "
              f"bootstrap n={meta['n_bootstrap']}\n")
     L.append(
         "**Question.** The dual-lever frontier established at the rank level that "
         f"S = S_rf · g^η passes the claim-level check at η={meta['eta_knee']:g} while "
-        "retaining Prong-1 targeting. Does the *system-level* architectural result "
-        "(Prong 3: gap closure in the calibrated cascade simulator) survive the "
+        "retaining Check-1 targeting. Does the *system-level* architectural result "
+        "(Check 3: gap reduction in the calibrated cascade simulator) survive the "
         "composition?\n"
     )
     a = meta["anchor"]
     L.append(
-        f"**Anchor.** reflective_floor audience_reach contrast vs additive = "
+        f"**Anchor.** reflective_threshold exposure contrast vs additive = "
         f"{a['value']:.3f} (known Phase-5 value {a['target']:.1f} ± {a['tol']:.1f}) → "
         f"{'**OK**' if a['ok'] else '**FAIL — do not use these results**'}.\n"
     )
@@ -408,7 +338,7 @@ def write_report(results: dict[str, Any]) -> None:
         "against claim labels — same caveat as the frontier's 5,000-seed step.\n"
     )
 
-    L.append("## Per-class audience reach (operating-curve view)\n")
+    L.append("## Per-class exposure (operating-curve view)\n")
     L.append("| regime | AR_low | AR_high | low_reduction% | high_reduction% | selectivity | cred_gap |")
     L.append("|---|---:|---:|---:|---:|---:|---:|")
     for row in results["reach_table"]:
@@ -419,14 +349,14 @@ def write_report(results: dict[str, Any]) -> None:
         )
     L.append("")
 
-    for metric in ("audience_reach", "cascade_size", "time_to_peak"):
+    for metric in ("exposure", "cascade_size", "time_to_peak"):
         L.append(f"## Contrasts — {metric}\n")
         L.append("Bootstrap (cascade-level, paired) CIs. Negative = closes the "
                  "low-minus-high gap relative to the baseline named in the column.\n")
-        L.append("| regime | vs additive | 95% CI | vs reflective_floor | 95% CI |")
+        L.append("| regime | vs additive | 95% CI | vs reflective_threshold | 95% CI |")
         L.append("|---|---:|---|---:|---|")
         va = results["contrasts_vs_additive"][metric]
-        vr = results["contrasts_vs_reflective_floor"][metric]
+        vr = results["contrasts_vs_reflective_threshold"][metric]
         for r in REGIME_ORDER:
             ca = va.get(r)
             cr = vr.get(r)
@@ -436,25 +366,25 @@ def write_report(results: dict[str, Any]) -> None:
         L.append("")
 
     L.append("## Reading\n")
-    ar = results["contrasts_vs_additive"]["audience_reach"]
-    rf_pt = ar["reflective_floor"]["diff_point"]
+    ar = results["contrasts_vs_additive"]["exposure"]
+    rf_pt = ar["reflective_threshold"]["diff_point"]
     knee = ar["composed_eta015"]
     full = ar["composed_eta100"]
     tail = ar["composed_tail010"]
-    knee_vs_rf = results["contrasts_vs_reflective_floor"]["audience_reach"]["composed_eta015"]
+    knee_vs_rf = results["contrasts_vs_reflective_threshold"]["exposure"]["composed_eta015"]
     L.append(
-        f"- reflective_floor alone closes the audience-reach gap by {rf_pt:+.2f}. "
+        f"- reflective_threshold alone closes the exposure gap by {rf_pt:+.2f}. "
         f"Composed η={meta['eta_knee']:g}: {knee['diff_point']:+.2f} "
         f"[{knee['diff_ci_lo']:+.2f}, {knee['diff_ci_hi']:+.2f}]; "
         f"unbounded η=1: {full['diff_point']:+.2f}; tail-only: {tail['diff_point']:+.2f}."
     )
     L.append(
-        f"- Composition increment (η={meta['eta_knee']:g} vs reflective_floor alone): "
+        f"- Composition increment (η={meta['eta_knee']:g} vs reflective_threshold alone): "
         f"{knee_vs_rf['diff_point']:+.3f} "
         f"[{knee_vs_rf['diff_ci_lo']:+.3f}, {knee_vs_rf['diff_ci_hi']:+.3f}]. "
         "A CI excluding zero in the negative direction means the bounded gate "
-        "*adds* gap closure on top of the architectural fix; a CI overlapping "
-        "zero means it leaves the architectural Prong-3 result intact (the "
+        "*adds* gap reduction on top of the architectural fix; a CI overlapping "
+        "zero means it leaves the architectural Check-3 result intact (the "
         "claim the manuscript needs is the latter — non-interference)."
     )
     L.append(f"\n**Discipline.** {meta['discipline']}\n")

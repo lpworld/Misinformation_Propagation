@@ -1,35 +1,3 @@
-"""Evaluate the xAI 2026 published weight vector in the E4 weight-space frame.
-
-In January 2026 xAI open-sourced the current X recommendation algorithm
-(github.com/xai-org/x-algorithm). The prediction stack was replaced (Phoenix
-transformer), but the score-aggregation layer retained the additive form
-``Final Score = SUM(weight_i * P(action_i))`` with published weights in
-``home-mixer/params/param.rs``. Restricted to the four heads our
-reconstruction models, the 2026 sub-vector is::
-
-    favorite (like) = 0.5, reply = 5.0, repost (retweet) = 1.0, quote = 5.0
-
-(the context-dependent BidirectionalFollowReplyWeightBoost = 15.0 is not a
-base weight and is excluded; quote maps to our deep head, whose target is
-``quoteCount > 0``).
-
-This driver evaluates that vector — fixed a priori from the public release,
-no tuning — with the identical deterministic-reach machinery, anchors, and
-paired bootstrap of ``analysis/run_weight_space_search.py`` (E4). The E4
-grid already proves no non-negative weight vector reaches the reflective
-floor's closure; this adds the one named point referees will ask about:
-X's own production re-weighting.
-
-Run (repo root)::
-
-    .venv\\Scripts\\python.exe -m analysis.run_xai2026_weight_point
-
-Outputs:
-
-* ``data/processed/phase5_extra/weight_space_search/xai2026_point.json``
-* ``paper/xai2026_weight_report.md``
-"""
-
 from __future__ import annotations
 
 import json
@@ -43,14 +11,14 @@ from scipy.stats import spearmanr
 from analysis.hypothesis import HIGH, LOW
 from analysis.run_weight_space_search import (
     ANCHOR_ADDITIVE_GAP,
-    ANCHOR_FLOOR_CLOSURE,
+    ANCHOR_THRESHOLD_GAP_REDUCTION,
     ANCHOR_TOL,
-    FLOOR,
-    FLOOR_SCALE,
+    THRESHOLD,
+    THRESHOLD_SCALE,
     HEADS,
     PHASE4_METRICS,
     PHASE4_PC,
-    bootstrap_closure_ci,
+    bootstrap_gap_reduction_ci,
     deterministic_reach,
 )
 from ranker.scoring import PUBLISHED_WEIGHTS
@@ -59,11 +27,9 @@ logger = logging.getLogger("xai2026_weight_point")
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT_JSON = ROOT / "data" / "processed" / "phase5_extra" / "weight_space_search" / "xai2026_point.json"
-REPORT_MD = ROOT / "paper" / "xai2026_weight_report.md"
+REPORT_MD = ROOT / "reports" / "xai2026_weight_report.md"
 
-# HEADS order = (reply, retweet, like, deep). Fixed a priori from
-# xai-org/x-algorithm home-mixer/params/param.rs (release of 2026).
-XAI_2026_WEIGHTS = {"reply": 5.0, "retweet": 1.0, "like": 0.5, "deep": 5.0}
+XAI_2026_WEIGHTS = {"reply": 5.0, "retweet": 1.0, "like": 0.5, "quote": 5.0}
 
 
 def run() -> dict:
@@ -82,7 +48,6 @@ def run() -> dict:
     calib = json.loads(PHASE4_METRICS.read_text(encoding="utf-8"))["calibration"]
     B = float(calib["baseline_exposures"])
 
-    # Anchors (same protocol as E4): bit-identical reach + gap reproduction.
     w_pub = np.array([PUBLISHED_WEIGHTS[h] for h in HEADS], dtype=np.float64)
     S_pub = P @ w_pub
     te_pub = deterministic_reach(S_pub, B)
@@ -91,55 +56,55 @@ def run() -> dict:
         raise RuntimeError(f"deterministic reach drifted from cache (err {repro_err})")
     gap_additive = float(te_pub[low].mean() - te_pub[high].mean())
 
-    slow_idx = [HEADS.index("reply"), HEADS.index("deep")]
-    S_slow = P[:, slow_idx] @ w_pub[slow_idx]
-    gate = 1.0 / (1.0 + np.exp(-(S_slow - FLOOR) / FLOOR_SCALE))
-    te_floor = deterministic_reach(S_pub * gate, B)
-    gap_floor = float(te_floor[low].mean() - te_floor[high].mean())
-    floor_closure = gap_floor - gap_additive
+    reflective_idx = [HEADS.index("reply"), HEADS.index("quote")]
+    S_reflective = P[:, reflective_idx] @ w_pub[reflective_idx]
+    gate = 1.0 / (1.0 + np.exp(-(S_reflective - THRESHOLD) / THRESHOLD_SCALE))
+    te_threshold = deterministic_reach(S_pub * gate, B)
+    gap_threshold = float(te_threshold[low].mean() - te_threshold[high].mean())
+    threshold_gap_reduction = gap_threshold - gap_additive
     if (
         abs(gap_additive - ANCHOR_ADDITIVE_GAP) > ANCHOR_TOL
-        or abs(floor_closure - ANCHOR_FLOOR_CLOSURE) > ANCHOR_TOL
+        or abs(threshold_gap_reduction - ANCHOR_THRESHOLD_GAP_REDUCTION) > ANCHOR_TOL
     ):
         raise RuntimeError("anchor reproduction failed — do not use results.")
     logger.info(
-        "anchors OK: additive gap %+.3f | floor closure %+.3f | repro err %.1e",
-        gap_additive, floor_closure, repro_err,
+        "anchors OK: additive gap %+.3f | threshold gap reduction %+.3f | repro err %.1e",
+        gap_additive, threshold_gap_reduction, repro_err,
     )
 
     w_xai = np.array([XAI_2026_WEIGHTS[h] for h in HEADS], dtype=np.float64)
     S_xai = P @ w_xai
     te_xai = deterministic_reach(S_xai, B)
     gap_xai = float(te_xai[low].mean() - te_xai[high].mean())
-    closure = gap_xai - gap_additive
-    frac = closure / floor_closure
+    gap_reduction = gap_xai - gap_additive
+    frac = gap_reduction / threshold_gap_reduction
     rho = float(spearmanr(S_xai, S_pub).statistic)
-    ci_lo, ci_hi = bootstrap_closure_ci(P, w_xai, w_pub, low, high, B)
+    ci_lo, ci_hi = bootstrap_gap_reduction_ci(P, w_xai, w_pub, low, high, B)
 
     wn = w_xai / w_xai.sum()
-    fast_share = float(wn[HEADS.index("retweet")] + wn[HEADS.index("like")])
+    reactive_share = float(wn[HEADS.index("retweet")] + wn[HEADS.index("like")])
 
     logger.info(
-        "xai_2026: gap %+.3f | closure %+.3f (%.1f%% of floor) CI [%+.2f, %+.2f] "
-        "| fast share %.4f | rho vs published %.4f",
-        gap_xai, closure, 100 * frac, ci_lo, ci_hi, fast_share, rho,
+        "xai_2026: gap %+.3f | gap reduction %+.3f (%.1f%% of threshold) CI [%+.2f, %+.2f] "
+        "| reactive share %.4f | rho vs published %.4f",
+        gap_xai, gap_reduction, 100 * frac, ci_lo, ci_hi, reactive_share, rho,
     )
 
     results = {
         "weights": XAI_2026_WEIGHTS,
         "source": "xai-org/x-algorithm home-mixer/params/param.rs (2026 release)",
-        "fast_share": fast_share,
+        "reactive_share": reactive_share,
         "gap": gap_xai,
         "additive_gap": gap_additive,
-        "floor_closure": floor_closure,
-        "closure": closure,
-        "closure_frac_of_floor": frac,
-        "closure_ci": [ci_lo, ci_hi],
+        "threshold_gap_reduction": threshold_gap_reduction,
+        "gap_reduction": gap_reduction,
+        "gap_reduction_frac_of_threshold": frac,
+        "gap_reduction_ci": [ci_lo, ci_hi],
         "spearman_vs_published": rho,
         "anchors": {
             "reach_repro_max_err": repro_err,
             "additive_gap": gap_additive,
-            "floor_closure": floor_closure,
+            "threshold_gap_reduction": threshold_gap_reduction,
         },
     }
     OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
@@ -152,34 +117,34 @@ def run() -> dict:
         "retains the additive aggregation `Final Score = SUM(w_i * P(action_i))` "
         "while replacing the prediction stack. Restricted to our four heads, the "
         "published 2026 weights are reply 5.0, repost 1.0, favorite 0.5, quote 5.0 "
-        "(2023 published: reply 13.5, retweet 1.0, like 0.5, deep 2.0). This is a "
+        "(2023 published: reply 13.5, retweet 1.0, like 0.5, quote 2.0). This is a "
         "sharper reply de-weighting than our pre-specified control (halved reply).\n",
         "| quantity | value |",
         "|---|---|",
-        f"| audience-reach gap under 2026 weights | {gap_xai:+.3f} |",
+        f"| exposure gap under 2026 weights | {gap_xai:+.3f} |",
         f"| gap under 2023 published weights (anchor) | {gap_additive:+.3f} |",
-        f"| closure vs additive | {closure:+.3f} [{ci_lo:+.2f}, {ci_hi:+.2f}] |",
-        f"| closure as % of reflective floor's ({floor_closure:+.2f}) | {100 * frac:+.1f}% |",
-        f"| fast-weight share | {fast_share:.4f} |",
+        f"| gap reduction vs additive | {gap_reduction:+.3f} [{ci_lo:+.2f}, {ci_hi:+.2f}] |",
+        f"| gap reduction as % of reflective threshold's ({threshold_gap_reduction:+.2f}) | {100 * frac:+.1f}% |",
+        f"| reactive-weight share | {reactive_share:.4f} |",
         f"| Spearman rho vs published score | {rho:.4f} |",
         "",
         "**Reading.** X's own 2026 production re-weighting, evaluated in the "
         "deterministic E4 frame, "
         + (
-            f"leaves the credibility gap statistically unchanged (closure "
-            f"{closure:+.2f}, CI [{ci_lo:+.2f}, {ci_hi:+.2f}] straddling zero, "
+            f"leaves the credibility gap statistically unchanged (gap reduction "
+            f"{gap_reduction:+.2f}, CI [{ci_lo:+.2f}, {ci_hi:+.2f}] straddling zero, "
             f"under a near-identical ranking, rho {rho:.3f})"
             if ci_lo < 0 < ci_hi
             else (
-                f"moves the gap the wrong way ({closure:+.2f}, i.e. it widens "
+                f"moves the gap the wrong way ({gap_reduction:+.2f}, i.e. it widens "
                 "the low-minus-high gap)"
-                if closure > 0
-                else f"recovers only {100 * frac:.1f}% of the reflective floor's closure"
+                if gap_reduction > 0
+                else f"recovers only {100 * frac:.1f}% of the reflective threshold's gap reduction"
             )
         )
         + ". This is consistent with the E4 exhaustive result that no "
-        "non-negative weight vector reproduces the floor's effect, and it "
-        "upgrades the Proposition-2 control from a hypothetical re-weighting to "
+        "non-negative weight vector reproduces the threshold's effect, and it "
+        "upgrades the Hypothesis 2 control from a hypothetical re-weighting to "
         "the platform's own deployed one.\n",
         "**Caveats.** The 2026 stack predicts many more heads (shares, dwell, "
         "clicks, negative feedback) than the four our reconstruction models; "

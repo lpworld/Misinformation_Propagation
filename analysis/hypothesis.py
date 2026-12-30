@@ -1,39 +1,3 @@
-"""Stage 2 hypothesis test: differential propagation of low- vs high-credibility content.
-
-Per the design specification §Two-stage analysis, the **primary metric** is the
-**cascade-size gap**: mean(size | low_credibility) − mean(size | high_credibility),
-computed *per regime*, then compared across regimes. Secondary metrics:
-audience-reach gap, time-to-peak gap. All three are gap-of-means contrasts.
-
-The architectural-mechanism claim predicts:
-
-    gap_ablated  <  gap_additive            (the ablation closes the gap)
-    gap_additive_retuned  ≈  gap_additive   (parameter tuning alone doesn't)
-
-Pre-registered. See ``paper/phase4_preregistration.md`` for the locked-in
-analysis plan.
-
-Definitions (cf. the design specification):
-
-* **size**: per cascade, ``n_reply + n_retweet + n_deep`` — the count-based
-  primitive (deep = quote proxy in our schema). likeCount is excluded
-  per the formula in the design specification.
-* **audience-reach**: simulator-side proxy = ``total_exposures``. The
-  observed-side definition (Σ unique-author follower counts) is not
-  directly recoverable in the simulator since we don't track which users
-  from the pool engage; total_exposures is the algorithmic-fan-out analog
-  and the right contrast for the architectural claim. Documented as a
-  proxy in the paper.
-* **time-to-peak**: per cascade, the t_hour with maximum n_reply (same
-  function used in Stage 1).
-
-Uncertainty: replicate-level CIs from running the simulator with multiple
-RNG seeds (each replicate produces one gap per regime; we take the mean
-and percentile CI across replicates). This captures Monte-Carlo error
-from the simulator's stochasticity. Cascade-level bootstrap is *not*
-layered on top — replicates already vary the per-cascade event sampling.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -48,24 +12,19 @@ LOW = "low_credibility"
 HIGH = "high_credibility"
 
 
-# ---- per-cascade metrics ------------------------------------------------
-
 def cascade_size(per_cascade: pd.DataFrame) -> np.ndarray:
-    """``n_reply + n_retweet + n_deep`` per cascade — the count-based size primitive."""
     return (
         per_cascade["n_reply"]
         + per_cascade["n_retweet"]
-        + per_cascade["n_deep"]
+        + per_cascade["n_quote"]
     ).to_numpy(dtype=np.float64)
 
 
-def audience_reach(per_cascade: pd.DataFrame) -> np.ndarray:
-    """Algorithmic-fan-out proxy for audience reach: ``total_exposures``."""
+def exposure(per_cascade: pd.DataFrame) -> np.ndarray:
     return per_cascade["total_exposures"].to_numpy(dtype=np.float64)
 
 
 def time_to_peak_per_cascade(per_bin: pd.DataFrame) -> pd.DataFrame:
-    """Per-cascade peak hour; columns ``[regime, replicate, cascade_id, t_peak]``."""
     if per_bin.empty:
         return pd.DataFrame(columns=["regime", "replicate", "cascade_id", "t_peak"])
     grouped = per_bin.loc[
@@ -77,33 +36,29 @@ def time_to_peak_per_cascade(per_bin: pd.DataFrame) -> pd.DataFrame:
     return grouped.reset_index(drop=True)
 
 
-# ---- gap computation ----------------------------------------------------
-
 @dataclass(frozen=True)
 class RegimeGap:
-    """Replicate-level gap (low − high) under one regime, one metric."""
 
     regime: str
     metric: str
     n_low_per_replicate: int
     n_high_per_replicate: int
     n_replicates: int
-    per_replicate_low_mean: np.ndarray   # length n_replicates
+    per_replicate_low_mean: np.ndarray
     per_replicate_high_mean: np.ndarray
-    per_replicate_gap: np.ndarray        # low_mean - high_mean per replicate
+    per_replicate_gap: np.ndarray
     gap_mean: float
-    gap_ci_lo: float                     # 2.5th percentile
-    gap_ci_hi: float                     # 97.5th percentile
+    gap_ci_lo: float
+    gap_ci_hi: float
 
 
 @dataclass(frozen=True)
 class CrossRegimeContrast:
-    """Difference-of-gaps between two regimes."""
 
     metric: str
-    regime_a: str                        # typically the baseline (additive)
-    regime_b: str                        # typically the comparator (ablated / retuned)
-    per_replicate_diff: np.ndarray       # gap_b - gap_a per replicate
+    regime_a: str
+    regime_b: str
+    per_replicate_diff: np.ndarray
     diff_mean: float
     diff_ci_lo: float
     diff_ci_hi: float
@@ -111,36 +66,19 @@ class CrossRegimeContrast:
 
 @dataclass(frozen=True)
 class BootstrapGap:
-    """Cascade-level percentile-bootstrap CI on the gap (low − high) per regime.
-
-    Uncertainty source: which cascades happened to be sampled. Per-cascade
-    outcome is the mean across replicates (averages out RNG noise), so the
-    bootstrap captures *seed-sampling* uncertainty rather than RNG noise.
-    For deterministic quantities (audience_reach), this is the only
-    meaningful CI; for stochastic ones (cascade_size, time_to_peak), it
-    complements the replicate-level CI.
-    """
 
     metric: str
     regime: str
     n_low: int
     n_high: int
     n_bootstrap: int
-    gap_point: float                     # mean over actual cascades (no resampling)
+    gap_point: float
     gap_ci_lo: float
     gap_ci_hi: float
 
 
 @dataclass(frozen=True)
 class BootstrapContrast:
-    """Paired cascade-level bootstrap CI on (gap_b − gap_a).
-
-    Pairing: the same bootstrap resample of cascade_ids is applied to both
-    regimes (the harness uses the same seeds across regimes, so each
-    cascade_id has well-defined outcomes under both). This gives the
-    cleanest comparison of what the architectural change does to the same
-    underlying content.
-    """
 
     metric: str
     regime_a: str
@@ -148,7 +86,7 @@ class BootstrapContrast:
     n_low: int
     n_high: int
     n_bootstrap: int
-    diff_point: float                    # contrast on actual cascades
+    diff_point: float
     diff_ci_lo: float
     diff_ci_hi: float
 
@@ -166,12 +104,6 @@ def compute_regime_gap(
     metric_name: str,
     metric_values: np.ndarray,
 ) -> RegimeGap:
-    """Compute the low-minus-high gap, broken out by replicate.
-
-    ``per_cascade`` must contain ``regime``, ``replicate``, and a
-    ``credibility_label`` column with values ``LOW`` / ``HIGH`` (others
-    are ignored).
-    """
     df = per_cascade.copy()
     df["_metric"] = metric_values
     df = df[df["regime"] == regime]
@@ -213,11 +145,6 @@ def cross_regime_contrast(
     gap_a: RegimeGap,
     gap_b: RegimeGap,
 ) -> CrossRegimeContrast:
-    """Paired difference of regime gaps, replicate by replicate.
-
-    Replicates use the same seeds in the harness (just different RNG for
-    event sampling), so the difference is paired.
-    """
     if gap_a.metric != gap_b.metric:
         raise ValueError(f"metric mismatch: {gap_a.metric} vs {gap_b.metric}")
     if gap_a.n_replicates != gap_b.n_replicates:
@@ -237,18 +164,10 @@ def cross_regime_contrast(
     )
 
 
-# ---- cascade-level bootstrap --------------------------------------------
-
 def _replicate_mean_per_cascade(
     per_cascade: pd.DataFrame,
     metric_values: np.ndarray,
 ) -> pd.DataFrame:
-    """Average ``metric_values`` across replicates for each (regime, cascade_id).
-
-    Returns a long DataFrame with columns
-    ``regime, cascade_id, credibility_label, value`` where ``value`` is
-    the per-cascade mean across replicates.
-    """
     work = per_cascade[["regime", "replicate", "cascade_id", "credibility_label"]].copy()
     work["_v"] = metric_values
     out = (
@@ -263,11 +182,6 @@ def _replicate_mean_per_cascade(
 def _wide_per_regime(
     repl_mean: pd.DataFrame, regimes: tuple[str, ...]
 ) -> pd.DataFrame:
-    """Pivot to one row per cascade_id with one column per regime.
-
-    Drops cascades that don't have an entry under every regime (shouldn't
-    happen given the harness, but defensive).
-    """
     wide = repl_mean.pivot_table(
         index=["cascade_id", "credibility_label"],
         columns="regime",
@@ -285,7 +199,6 @@ def cascade_bootstrap_gap(
     n_bootstrap: int = 1000,
     rng: np.random.Generator | None = None,
 ) -> BootstrapGap:
-    """Percentile bootstrap CI on (mean_low − mean_high) for one regime."""
     rng = rng or np.random.default_rng(1337)
     low = repl_mean_wide[repl_mean_wide["credibility_label"] == LOW][regime].to_numpy(dtype=np.float64)
     high = repl_mean_wide[repl_mean_wide["credibility_label"] == HIGH][regime].to_numpy(dtype=np.float64)
@@ -317,12 +230,6 @@ def cascade_bootstrap_contrast(
     n_bootstrap: int = 1000,
     rng: np.random.Generator | None = None,
 ) -> BootstrapContrast:
-    """Paired cascade-level bootstrap CI on (gap_b − gap_a).
-
-    The same resample of cascade_ids is applied to both regimes — this
-    is the right design because the harness uses the same seeds across
-    regimes, so each cascade has a well-defined paired outcome.
-    """
     rng = rng or np.random.default_rng(1337)
     low_mask = repl_mean_wide["credibility_label"] == LOW
     high_mask = repl_mean_wide["credibility_label"] == HIGH
@@ -356,8 +263,6 @@ def cascade_bootstrap_contrast(
     )
 
 
-# ---- one-call orchestrator ----------------------------------------------
-
 def run_stage2(
     per_cascade: pd.DataFrame,
     per_bin: pd.DataFrame,
@@ -367,36 +272,14 @@ def run_stage2(
     n_bootstrap: int = 1000,
     bootstrap_seed: int = 1337,
 ) -> dict:
-    """Compute the full Stage 2 table: gap per (metric, regime) plus contrasts.
-
-    Two uncertainty layers:
-
-    * **Replicate-level CI** (per pre-registration): variance across
-      simulator RNG seeds with fixed cascade pool. Captures Monte-Carlo
-      error from event sampling.
-    * **Cascade-level bootstrap CI** (methodology amendment 2026-04-26):
-      replicate-mean per cascade, then bootstrap over cascade_ids with
-      paired resampling across regimes. Captures seed-sampling
-      uncertainty. For deterministic metrics like ``audience_reach``,
-      this is the only meaningful CI source.
-
-    Returns:
-        dict with keys:
-            "gaps":               {metric: {regime: RegimeGap}}
-            "contrasts":          {metric: {regime: CrossRegimeContrast}}
-            "bootstrap_gaps":     {metric: {regime: BootstrapGap}}
-            "bootstrap_contrasts":{metric: {regime: BootstrapContrast}}
-    """
     if baseline_regime not in regimes:
         raise ValueError(
             f"baseline_regime {baseline_regime!r} not in regimes {regimes!r}"
         )
 
-    # per-cascade metrics (vectorized once, then sliced per regime)
     size = cascade_size(per_cascade)
-    reach = audience_reach(per_cascade)
+    reach = exposure(per_cascade)
 
-    # time-to-peak comes from per_bin; left-join onto per_cascade
     t2p_df = time_to_peak_per_cascade(per_bin)
     pc = per_cascade.merge(
         t2p_df, on=["regime", "replicate", "cascade_id"], how="left"
@@ -405,7 +288,7 @@ def run_stage2(
 
     metric_arrays = {
         "cascade_size": size,
-        "audience_reach": reach,
+        "exposure": reach,
         "time_to_peak": t2p,
     }
 
@@ -429,8 +312,6 @@ def run_stage2(
                 gaps[metric_name][regime],
             )
 
-    # Cascade-level bootstrap: pool replicates, bootstrap over cascade_ids
-    # with paired resampling for cross-regime contrasts.
     rng_b = np.random.default_rng(bootstrap_seed)
     bs_gaps: dict[str, dict[str, BootstrapGap]] = {}
     bs_contrasts: dict[str, dict[str, BootstrapContrast]] = {}
@@ -467,7 +348,7 @@ __all__ = [
     "BootstrapGap",
     "CrossRegimeContrast",
     "RegimeGap",
-    "audience_reach",
+    "exposure",
     "cascade_bootstrap_contrast",
     "cascade_bootstrap_gap",
     "cascade_size",

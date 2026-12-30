@@ -1,22 +1,3 @@
-"""Phase 2 driver: train stub ranker, simulate cascades under all three regimes, validate.
-
-Run::
-
-    uv run python -m analysis.run_phase2
-    uv run python -m analysis.run_phase2 --config configs/experiment_phase2_mvp.yaml
-
-The driver runs the simulator under all three pre-specified regimes
-(``additive``, ``ablated``, ``additive_retuned``) so we can eyeball whether
-they produce qualitatively different cascades on the MVP scale. The Phase 2
-*decision gate* per the design specification is "no errors, plausible outputs" — not the
-hypothesis test. That comes in Phase 4 with labels.
-
-Outputs:
-    data/processed/phase2_mvp/ranker/        — trained ranker + scaler
-    data/processed/phase2_mvp/sim_*.parquet  — per-bin & per-cascade outputs
-    paper/phase2_report.md                   — human-readable summary
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -72,18 +53,15 @@ def _make_sim_config(cfg: dict[str, Any]) -> SimConfig:
 
 
 def _build_scoring_configs(cfg: dict[str, Any]) -> dict[str, ScoringConfig]:
-    """Build the three pre-specified regimes, with alpha overridden from yaml."""
     defaults = make_default_configs()
     alpha = float(cfg["scoring"].get("alpha", 1.0))
-    # Re-create the ablated config with the requested alpha; the others
-    # don't depend on alpha.
-    abl = defaults["ablated"]
-    defaults["ablated"] = ScoringConfig(
-        regime="ablated",
+    abl = defaults["multiplicative"]
+    defaults["multiplicative"] = ScoringConfig(
+        regime="multiplicative",
         weights=abl.weights,
         alpha=alpha,
-        slow_heads=abl.slow_heads,
-        fast_heads=abl.fast_heads,
+        reflective_heads=abl.reflective_heads,
+        reactive_heads=abl.reactive_heads,
     )
     return defaults
 
@@ -97,13 +75,11 @@ def run(config_path: Path) -> None:
     ranker_dir = out_dir / cfg["artifacts"]["ranker_subdir"]
     report_path = ROOT / cfg["artifacts"]["report_path"]
 
-    # --- 1. data --------------------------------------------------------
     parquet = ROOT / cfg["data"]["part_parquet"]
     logger.info("loading cleaned data from %s", parquet)
     df = pd.read_parquet(parquet)
     logger.info("loaded %s rows × %s cols", f"{len(df):,}", len(df.columns))
 
-    # --- 2. train stub ranker ------------------------------------------
     train_cfg = _make_train_config(cfg)
     from ranker.features import FEATURE_NAMES
     n_features = len(FEATURE_NAMES)
@@ -116,7 +92,6 @@ def run(config_path: Path) -> None:
     save_ranker(result, ranker_dir)
     logger.info("ranker saved to %s", ranker_dir)
 
-    # --- 3. sample users + seeds ---------------------------------------
     n_users = int(cfg["simulation"]["n_users"])
     n_cascades = int(cfg["simulation"]["n_cascades"])
     originals_only = bool(cfg["simulation"].get("originals_only_seeds", False))
@@ -124,7 +99,6 @@ def run(config_path: Path) -> None:
     user_pool = sample_users(df, n=n_users, seed=seed)
     seeds = sample_seeds(df, n=n_cascades, seed=seed, originals_only=originals_only)
 
-    # --- 4. simulate under all three regimes ---------------------------
     sim_cfg = _make_sim_config(cfg)
     scoring_configs = _build_scoring_configs(cfg)
 
@@ -143,7 +117,6 @@ def run(config_path: Path) -> None:
         r.per_bin.to_parquet(out_dir / f"sim_{name}_per_bin.parquet", index=False)
         r.per_cascade.to_parquet(out_dir / f"sim_{name}_per_cascade.parquet", index=False)
 
-    # --- 5. Stage 1 validation on the additive regime -------------------
     primary = sim_results["additive"]
     stage1 = stage1_root_reply_check(df, primary.per_cascade)
     logger.info(
@@ -151,14 +124,11 @@ def run(config_path: Path) -> None:
         stage1.ks_stat, stage1.ks_pvalue, stage1.obs_median, stage1.sim_median,
     )
 
-    # Run the same Stage 1 check on the other regimes too — useful for the
-    # report even though it isn't used as the gate.
     stage1_per_regime = {
         name: stage1_root_reply_check(df, r.per_cascade)
         for name, r in sim_results.items()
     }
 
-    # --- 6. report ------------------------------------------------------
     write_report(
         config_path=config_path,
         cfg=cfg,
@@ -170,7 +140,6 @@ def run(config_path: Path) -> None:
     )
     logger.info("wrote report to %s", report_path)
 
-    # --- 7. machine-readable metrics (for downstream scripting) --------
     metrics = {
         "config": cfg,
         "train_metrics": result.metrics,
@@ -179,7 +148,7 @@ def run(config_path: Path) -> None:
         },
         "sim_per_cascade_summary": {
             name: r.per_cascade[
-                ["n_reply", "n_retweet", "n_like", "n_deep", "score"]
+                ["n_reply", "n_retweet", "n_like", "n_quote", "score"]
             ].describe().to_dict()
             for name, r in sim_results.items()
         },
@@ -209,7 +178,6 @@ def write_report(
         f"n_cascades={cfg['simulation']['n_cascades']}\n"
     )
 
-    # Training
     lines.append("## 1. Stub Heavy Ranker training\n")
     lines.append("```")
     for k, v in train_metrics.items():
@@ -223,19 +191,17 @@ def write_report(
         "expected — calibrated MaskNet replaces this in Phase 3.\n"
     )
 
-    # Per-regime simulation summaries
     lines.append("## 2. Simulated cascades — per regime\n")
     for name, r in sim_results.items():
         cfg_r = scoring_configs[name]
         lines.append(f"### regime = `{name}`  ({cfg_r.regime}, alpha={cfg_r.alpha})\n")
         desc = r.per_cascade[
-            ["n_reply", "n_retweet", "n_like", "n_deep", "score", "total_exposures"]
+            ["n_reply", "n_retweet", "n_like", "n_quote", "score", "total_exposures"]
         ].describe(percentiles=[0.5, 0.9, 0.99])
         lines.append("```")
         lines.append(desc.to_string(float_format=lambda x: f"{x:,.2f}"))
         lines.append("```\n")
 
-    # Stage 1
     lines.append("## 3. Stage 1 validation — root-reply-count distribution\n")
     lines.append(
         "Two-sample KS + Mann–Whitney between observed root.replyCount "
@@ -269,7 +235,7 @@ def write_report(
     )
     lines.append(
         "- Three scoring regimes wired and producing non-degenerate scores: "
-        "see § 2 (variance in per-cascade `score` and downstream counts)."
+        "see Section 2 (variance in per-cascade `score` and downstream counts)."
     )
     lines.append(
         "- Refactor opportunities to flag for Phase 3:"

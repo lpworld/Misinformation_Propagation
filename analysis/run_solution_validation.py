@@ -1,39 +1,3 @@
-"""Solution-validation experiment for the reflective-floor intervention.
-
-Validates that the reflective-floor scoring intervention *fixes the diagnosed
-pathology* — fast-class (reactive) signal substitutability amplifying
-low-credibility content — rather than merely shifting a group-average score.
-
-The diagnosed pathology (Phase 4) is that under the additive aggregation
-``S = Σ_k w_k · p_k`` a large fraction of a seed's score can come from the
-*fast/reactive* heads (retweet + like), which are one-click endorsements that
-do not require reading. Low-credibility content exploits this by accruing
-reactive endorsement without provoking effortful (slow) engagement. The
-reflective-floor intervention gates the additive score on a sigmoid of the
-*slow-weighted* contribution:
-
-    score_rf = S_additive · sigmoid((S_slow_weighted − floor) / scale)
-
-with ``S_slow_weighted = w_reply·p_reply + w_deep·p_deep``.
-
-A genuine fix must satisfy three things, tested here:
-
-* **Targeting** (Prong 1): the seeds the intervention *demotes* (loses rank)
-  are precisely the fast-substitution seeds, and that demoted set is enriched
-  for low-credibility content — NOT a uniform across-the-board penalty on
-  low-cred.
-* **Specificity** (Prong 1d): genuinely slow-validated content is not punished
-  regardless of its credibility label.
-* **Independent validity** (Prong 2): on an independent, claim-level
-  misinformation label (LLM-judged false/misleading claims, breaking the
-  circularity of URL-domain labels), the intervention demotes claim-confirmed
-  misinformation more.
-
-Run from the repo root with the project venv (NOT uv)::
-
-    .venv/Scripts/python.exe -m analysis.run_solution_validation
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -54,19 +18,16 @@ from simulation.cascade import _seed_probs
 logger = logging.getLogger("run_solution_validation")
 ROOT = Path(__file__).resolve().parents[1]
 
-# Score-aggregation weights (the design specification §Score aggregation; task spec).
 W_REPLY = 13.5
-W_DEEP = 2.0
+W_QUOTE = 2.0
 W_RETWEET = 1.0
 W_LIKE = 0.5
 
-# Reflective-floor gate parameters (task spec).
-FLOOR = 1.0
-FLOOR_SCALE = 0.5
+THRESHOLD = 1.0
+THRESHOLD_SCALE = 0.5
 
 SEED = 1337
 
-# Default I/O.
 DIAGNOSTIC_PARQUET = (
     ROOT / "data" / "processed" / "phase4" / "ranker_predictions" / "diagnostic.parquet"
 )
@@ -78,10 +39,9 @@ PART1_PARQUET = ROOT / "data" / "processed" / "part_1.parquet"
 PHASE4_CONFIG = ROOT / "configs" / "experiment_phase4.yaml"
 
 OUT_DIR = ROOT / "data" / "processed" / "phase5_extra" / "solution_validation"
-REPORT_PATH = ROOT / "paper" / "solution_validation_report.md"
-FIG_DIR = ROOT / "paper" / "figures"
+REPORT_PATH = ROOT / "reports" / "solution_validation_report.md"
+FIG_DIR = ROOT / "reports" / "figures"
 
-# Okabe-Ito colorblind-safe palette (matches analysis/make_figures.py).
 CB = {
     "blue": "#0072B2",
     "orange": "#E69F00",
@@ -94,41 +54,33 @@ CB = {
     "grey": "#999999",
 }
 
-LABEL_LOW = LOW   # "low_credibility"
-LABEL_HIGH = HIGH  # "high_credibility"
+LABEL_LOW = LOW
+LABEL_HIGH = HIGH
 
 
-# ---- scoring primitives -------------------------------------------------
+def reflective_contrib(p_reply: np.ndarray, p_quote: np.ndarray) -> np.ndarray:
+    return W_REPLY * np.asarray(p_reply, np.float64) + W_QUOTE * np.asarray(p_quote, np.float64)
 
 
-def slow_contrib(p_reply: np.ndarray, p_deep: np.ndarray) -> np.ndarray:
-    """Slow-weighted contribution: ``w_reply·p_reply + w_deep·p_deep``."""
-    return W_REPLY * np.asarray(p_reply, np.float64) + W_DEEP * np.asarray(p_deep, np.float64)
-
-
-def fast_contrib(p_retweet: np.ndarray, p_like: np.ndarray) -> np.ndarray:
-    """Fast-weighted contribution: ``w_retweet·p_retweet + w_like·p_like``."""
+def reactive_contrib(p_retweet: np.ndarray, p_like: np.ndarray) -> np.ndarray:
     return W_RETWEET * np.asarray(p_retweet, np.float64) + W_LIKE * np.asarray(p_like, np.float64)
 
 
-def reflective_floor_gate(s_slow_weighted: np.ndarray) -> np.ndarray:
-    """Sigmoid gate ``sigmoid((S_slow_weighted − floor) / scale)``."""
-    z = (np.asarray(s_slow_weighted, np.float64) - FLOOR) / max(FLOOR_SCALE, 1e-9)
+def reflective_threshold_gate(s_reflective_weighted: np.ndarray) -> np.ndarray:
+    z = (np.asarray(s_reflective_weighted, np.float64) - THRESHOLD) / max(THRESHOLD_SCALE, 1e-9)
     return 1.0 / (1.0 + np.exp(-z))
 
 
-def reflective_floor_score(s_additive: np.ndarray, s_slow_weighted: np.ndarray) -> np.ndarray:
-    """Reflective-floor score = additive · gate(S_slow_weighted)."""
-    return np.asarray(s_additive, np.float64) * reflective_floor_gate(s_slow_weighted)
+def reflective_threshold_score(s_additive: np.ndarray, s_reflective_weighted: np.ndarray) -> np.ndarray:
+    return np.asarray(s_additive, np.float64) * reflective_threshold_gate(s_reflective_weighted)
 
 
 def percentile_rank(x: np.ndarray) -> np.ndarray:
-    """Percentile rank in [0, 100] of each element within ``x`` (average ties)."""
     x = np.asarray(x, np.float64)
     n = x.size
     if n == 0:
         return x
-    ranks = stats.rankdata(x, method="average")  # 1..n
+    ranks = stats.rankdata(x, method="average")
     return 100.0 * (ranks - 1.0) / (n - 1.0) if n > 1 else np.zeros_like(x)
 
 
@@ -140,7 +92,6 @@ def bootstrap_diff_ci(
     rng: np.random.Generator,
     alpha: float = 0.05,
 ) -> dict[str, float]:
-    """Bootstrap CI on ``mean(a) − mean(b)`` (independent resampling)."""
     a = np.asarray(a, np.float64)
     b = np.asarray(b, np.float64)
     point = float(a.mean() - b.mean())
@@ -153,40 +104,34 @@ def bootstrap_diff_ci(
     return {"diff_point": point, "diff_ci_lo": lo, "diff_ci_hi": hi}
 
 
-# ---- Prong 1: targeting -------------------------------------------------
-
-
-def run_prong1(diag: pd.DataFrame, rng: np.random.Generator) -> tuple[dict[str, Any], pd.DataFrame]:
-    """Targeting validation on the 5,000 Phase-4 diagnostic seeds."""
+def run_targeting(diag: pd.DataFrame, rng: np.random.Generator) -> tuple[dict[str, Any], pd.DataFrame]:
     p_reply = diag["p_reply"].to_numpy(np.float64)
     p_retweet = diag["p_retweet"].to_numpy(np.float64)
     p_like = diag["p_like"].to_numpy(np.float64)
-    p_deep = diag["p_deep"].to_numpy(np.float64)
+    p_quote = diag["p_quote"].to_numpy(np.float64)
     labels = diag["credibility_label"].to_numpy()
 
-    s_slow = slow_contrib(p_reply, p_deep)
-    s_fast = fast_contrib(p_retweet, p_like)
-    s_add = s_slow + s_fast
+    s_reflective = reflective_contrib(p_reply, p_quote)
+    s_reactive = reactive_contrib(p_retweet, p_like)
+    s_add = s_reflective + s_reactive
 
-    # Verify recomputed additive == stored score_additive to ~1e-6.
     stored_add = diag["score_additive"].to_numpy(np.float64)
     max_abs_err = float(np.max(np.abs(s_add - stored_add)))
     add_matches = bool(max_abs_err < 1e-6)
     logger.info("S_add recomputation max abs error vs score_additive: %.3e (match=%s)",
                 max_abs_err, add_matches)
 
-    substitutability_share = s_fast / s_add  # fraction of additive score from fast signals
+    substitutability_share = s_reactive / s_add
 
-    s_rf = reflective_floor_score(s_add, s_slow)
+    s_rf = reflective_threshold_score(s_add, s_reflective)
 
     rank_add = percentile_rank(s_add)
     rank_rf = percentile_rank(s_rf)
-    demotion = rank_add - rank_rf  # positive ⇒ demoted by the intervention
+    demotion = rank_add - rank_rf
 
     low_mask = labels == LABEL_LOW
     high_mask = labels == LABEL_HIGH
 
-    # (a) substitutability_share by class + bootstrap CI on (low − high).
     sub_low = substitutability_share[low_mask]
     sub_high = substitutability_share[high_mask]
     sub_ci = bootstrap_diff_ci(sub_low, sub_high, rng=rng)
@@ -194,11 +139,9 @@ def run_prong1(diag: pd.DataFrame, rng: np.random.Generator) -> tuple[dict[str, 
                 sub_low.mean(), sub_high.mean(), sub_ci["diff_point"],
                 sub_ci["diff_ci_lo"], sub_ci["diff_ci_hi"])
 
-    # (b) Spearman correlation between substitutability_share and demotion.
     rho, pval = stats.spearmanr(substitutability_share, demotion)
     logger.info("(b) Spearman(substitutability_share, demotion): rho=%.4f p=%.3e", rho, pval)
 
-    # (c) Top-quartile most-demoted vs bottom-quartile.
     q75 = np.quantile(demotion, 0.75)
     q25 = np.quantile(demotion, 0.25)
     top_mask = demotion >= q75
@@ -223,30 +166,29 @@ def run_prong1(diag: pd.DataFrame, rng: np.random.Generator) -> tuple[dict[str, 
                 quartile["bottom_quartile_demoted"]["mean_substitutability_share"],
                 quartile["bottom_quartile_demoted"]["low_cred_fraction"])
 
-    # (d) Specificity: among high-slow_contrib seeds (top tercile), demotion by label.
-    slow_t66 = np.quantile(s_slow, 2.0 / 3.0)
-    high_slow_mask = s_slow >= slow_t66
-    hs_low = high_slow_mask & low_mask
-    hs_high = high_slow_mask & high_mask
+    reflective_t66 = np.quantile(s_reflective, 2.0 / 3.0)
+    high_reflective_mask = s_reflective >= reflective_t66
+    hs_low = high_reflective_mask & low_mask
+    hs_high = high_reflective_mask & high_mask
     specificity = {
-        "slow_contrib_tercile_threshold": float(slow_t66),
-        "n_high_slow": int(high_slow_mask.sum()),
-        "high_slow_low_cred": {
+        "reflective_contrib_tercile_threshold": float(reflective_t66),
+        "n_high_reflective": int(high_reflective_mask.sum()),
+        "high_reflective_low_cred": {
             "n": int(hs_low.sum()),
             "mean_demotion": float(demotion[hs_low].mean()) if hs_low.any() else float("nan"),
         },
-        "high_slow_high_cred": {
+        "high_reflective_high_cred": {
             "n": int(hs_high.sum()),
             "mean_demotion": float(demotion[hs_high].mean()) if hs_high.any() else float("nan"),
         },
     }
-    logger.info("(d) specificity (high slow_contrib): demotion low=%.4f (n=%d) high=%.4f (n=%d)",
-                specificity["high_slow_low_cred"]["mean_demotion"],
-                specificity["high_slow_low_cred"]["n"],
-                specificity["high_slow_high_cred"]["mean_demotion"],
-                specificity["high_slow_high_cred"]["n"])
+    logger.info("(d) specificity (high reflective_contrib): demotion low=%.4f (n=%d) high=%.4f (n=%d)",
+                specificity["high_reflective_low_cred"]["mean_demotion"],
+                specificity["high_reflective_low_cred"]["n"],
+                specificity["high_reflective_high_cred"]["mean_demotion"],
+                specificity["high_reflective_high_cred"]["n"])
 
-    prong1 = {
+    targeting = {
         "n_seeds": int(len(diag)),
         "n_low": int(low_mask.sum()),
         "n_high": int(high_mask.sum()),
@@ -263,7 +205,7 @@ def run_prong1(diag: pd.DataFrame, rng: np.random.Generator) -> tuple[dict[str, 
             "expectation": "strong positive",
         },
         "c_quartile_contrast": quartile,
-        "d_specificity_high_slow_contrib": specificity,
+        "d_specificity_high_reflective_contrib": specificity,
     }
 
     per_seed = pd.DataFrame(
@@ -273,39 +215,29 @@ def run_prong1(diag: pd.DataFrame, rng: np.random.Generator) -> tuple[dict[str, 
             "p_reply": p_reply,
             "p_retweet": p_retweet,
             "p_like": p_like,
-            "p_deep": p_deep,
-            "slow_contrib": s_slow,
-            "fast_contrib": s_fast,
+            "p_quote": p_quote,
+            "reflective_contrib": s_reflective,
+            "reactive_contrib": s_reactive,
             "score_additive": s_add,
-            "score_reflective_floor": s_rf,
+            "score_reflective_threshold": s_rf,
             "substitutability_share": substitutability_share,
             "rank_additive": rank_add,
-            "rank_reflective_floor": rank_rf,
+            "rank_reflective_threshold": rank_rf,
             "demotion": demotion,
         }
     )
-    return prong1, per_seed
+    return targeting, per_seed
 
 
-# ---- Prong 2: independent claim-level validation ------------------------
-
-
-def run_prong2(claim: pd.DataFrame, config_path: Path) -> tuple[dict[str, Any], pd.DataFrame]:
-    """Independent claim-level validation on the 400-tweet LLM-labeled sample."""
-    # Encoding of the independent label.
+def run_claim_level(claim: pd.DataFrame, config_path: Path) -> tuple[dict[str, Any], pd.DataFrame]:
     counts = claim["llm_label"].value_counts(dropna=False)
     logger.info("llm_label distinct values + counts:\n%s", counts.to_string())
 
-    # claim_misinfo := the claim is false/misleading/unverified.
-    # Encoding (printed above): YES = states/implies a false-or-misleading claim,
-    # UNCLEAR = unverified/ambiguous, NO = not misinfo. Treat YES and UNCLEAR as
-    # claim_misinfo=True (false/misleading/unverified), NO as False.
     lab = claim["llm_label"].astype(str).str.upper()
     claim_misinfo = lab.isin(["YES", "UNCLEAR"]).to_numpy()
     logger.info("claim_misinfo=True: %d (YES+UNCLEAR), False: %d (NO)",
                 int(claim_misinfo.sum()), int((~claim_misinfo).sum()))
 
-    # Recover full feature rows for the 400 tweets from part_1.
     cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     part_parquet = ROOT / cfg["data"]["part_parquet"]
     ranker_dir = ROOT / cfg["ranker"]["load_dir"]
@@ -318,7 +250,6 @@ def run_prong2(claim: pd.DataFrame, config_path: Path) -> tuple[dict[str, Any], 
     n_found = int(feat.index.isin(ids).sum())
     logger.info("recovered %d / %d feature rows from part_1", n_found, len(ids))
 
-    # Reindex to claim order (drop any not found — expect 0 missing).
     claim = claim.copy()
     claim["id_str"] = claim["id_str"].astype(str)
     keep = claim["id_str"].isin(feat.index)
@@ -333,17 +264,17 @@ def run_prong2(claim: pd.DataFrame, config_path: Path) -> tuple[dict[str, Any], 
     p_reply = probs["reply"].astype(np.float64)
     p_retweet = probs["retweet"].astype(np.float64)
     p_like = probs["like"].astype(np.float64)
-    p_deep = probs["deep"].astype(np.float64)
+    p_quote = probs["quote"].astype(np.float64)
 
-    s_slow = slow_contrib(p_reply, p_deep)
-    s_fast = fast_contrib(p_retweet, p_like)
-    s_add = s_slow + s_fast
-    gate = reflective_floor_gate(s_slow)
+    s_reflective = reflective_contrib(p_reply, p_quote)
+    s_reactive = reactive_contrib(p_retweet, p_like)
+    s_add = s_reflective + s_reactive
+    gate = reflective_threshold_gate(s_reflective)
     s_rf = s_add * gate
 
     rank_add = percentile_rank(s_add)
     rank_rf = percentile_rank(s_rf)
-    demotion = rank_add - rank_rf  # within these 400
+    demotion = rank_add - rank_rf
 
     cred = claim["credibility_label"].to_numpy()
 
@@ -370,14 +301,13 @@ def run_prong2(claim: pd.DataFrame, config_path: Path) -> tuple[dict[str, Any], 
                 overall["misinfo_true"]["n"], overall["misinfo_false"]["mean_gate"],
                 overall["misinfo_false"]["mean_demotion"], overall["misinfo_false"]["n"])
 
-    # Isolate from URL label: within URL-high-credibility subset.
     high_sub = cred == LABEL_HIGH
     within_high = _split(claim_misinfo, sub=high_sub)
     logger.info("(P2) within URL-high-cred: misinfo n=%d (gate=%.4f demotion=%.4f) | clean n=%d",
                 within_high["misinfo_true"]["n"], within_high["misinfo_true"]["mean_gate"],
                 within_high["misinfo_true"]["mean_demotion"], within_high["misinfo_false"]["n"])
 
-    prong2 = {
+    claim_level = {
         "n_tweets": int(len(claim)),
         "n_found_in_part1": n_found,
         "llm_label_counts": {str(k): int(v) for k, v in counts.items()},
@@ -398,35 +328,33 @@ def run_prong2(claim: pd.DataFrame, config_path: Path) -> tuple[dict[str, Any], 
             "p_reply": p_reply,
             "p_retweet": p_retweet,
             "p_like": p_like,
-            "p_deep": p_deep,
-            "slow_contrib": s_slow,
-            "fast_contrib": s_fast,
+            "p_quote": p_quote,
+            "reflective_contrib": s_reflective,
+            "reactive_contrib": s_reactive,
             "score_additive": s_add,
             "gate": gate,
-            "score_reflective_floor": s_rf,
+            "score_reflective_threshold": s_rf,
             "demotion": demotion,
         }
     )
-    return prong2, per_tweet
-
-
-# ---- figure -------------------------------------------------------------
+    return claim_level, per_tweet
 
 
 def make_figure(per_seed: pd.DataFrame, p2_per_tweet: pd.DataFrame, out_dir: Path) -> list[Path]:
-    """Two-panel validation figure (Okabe-Ito, serif ~9pt)."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     plt.rcParams.update({
+        "font.serif": ["Times New Roman", "Times", "Nimbus Roman", "DejaVu Serif"],
+        "mathtext.fontset": "stix",
         "font.family": "serif",
         "font.size": 9.0,
-        "axes.titlesize": 10.0,
+        "axes.titlesize": 9.5,
         "axes.labelsize": 9.0,
-        "xtick.labelsize": 8.0,
-        "ytick.labelsize": 8.0,
-        "legend.fontsize": 8.0,
+        "xtick.labelsize": 8.5,
+        "ytick.labelsize": 8.5,
+        "legend.fontsize": 8.5,
         "axes.spines.top": False,
         "axes.spines.right": False,
         "axes.linewidth": 0.8,
@@ -439,18 +367,16 @@ def make_figure(per_seed: pd.DataFrame, p2_per_tweet: pd.DataFrame, out_dir: Pat
         "ps.fonttype": 42,
     })
 
-    fig, (axa, axb) = plt.subplots(1, 2, figsize=(6.8, 3.1))
+    fig, (axa, axb) = plt.subplots(1, 2, figsize=(6.0, 3.0))
 
-    # Panel (a): demotion vs substitutability_share, low/high colored, binned means + trend.
     for label, color, name in [
-        (LABEL_LOW, CB["vermilion"], "low-cred."),
-        (LABEL_HIGH, CB["blue"], "high-cred."),
+        (LABEL_LOW, CB["vermilion"], "low-credibility"),
+        (LABEL_HIGH, CB["blue"], "high-credibility"),
     ]:
         m = per_seed["credibility_label"].to_numpy() == label
         x = per_seed.loc[m, "substitutability_share"].to_numpy()
         y = per_seed.loc[m, "demotion"].to_numpy()
         axa.scatter(x, y, s=3, color=color, alpha=0.12, edgecolors="none")
-        # Binned means.
         edges = np.linspace(np.nanmin(per_seed["substitutability_share"]),
                             np.nanmax(per_seed["substitutability_share"]), 13)
         idx = np.digitize(x, edges)
@@ -462,15 +388,14 @@ def make_figure(per_seed: pd.DataFrame, p2_per_tweet: pd.DataFrame, out_dir: Pat
                 by.append(float(y[sel].mean()))
         axa.plot(bx, by, "-o", color=color, markersize=4, label=name)
     axa.axhline(0.0, color="black", ls="--", lw=0.9)
-    axa.set_xlabel("substitutability share  (fast / additive score)")
-    axa.set_ylabel("demotion  (rank$_{add}$ − rank$_{rf}$, pct pts)")
-    axa.set_title("(a) The fix targets fast-substitution content", fontsize=9.5)
+    axa.set_xlabel("Reactive share of the score")
+    axa.set_ylabel("Demotion (percentile points)")
+    axa.set_title("(a) How far the gate moves\neach tweet down")
     axa.legend(loc="upper left", frameon=False)
     axa.grid(True, axis="both")
 
-    # Panel (b): reflective-floor demotion by independent claim-level label.
-    cats = [("claim misinfo\n(YES/UNCLEAR)", True, CB["vermilion"]),
-            ("not misinfo\n(NO)", False, CB["blue"])]
+    cats = [("Rated misleading\nor unclear", True, CB["vermilion"]),
+            ("Other tweets", False, CB["blue"])]
     xs = np.arange(len(cats))
     means, errs, ns = [], [], []
     for _, val, _c in cats:
@@ -478,27 +403,16 @@ def make_figure(per_seed: pd.DataFrame, p2_per_tweet: pd.DataFrame, out_dir: Pat
         d = p2_per_tweet.loc[sel, "demotion"].to_numpy()
         means.append(float(d.mean()))
         ns.append(int(sel.sum()))
-        # Standard error of the mean as a simple uncertainty band.
         errs.append(float(d.std(ddof=1) / np.sqrt(len(d))) if len(d) > 1 else 0.0)
     bars = axb.bar(xs, means, yerr=errs, capsize=4,
                    color=[c[2] for c in cats], edgecolor="white", width=0.62)
     axb.axhline(0.0, color="black", ls="--", lw=0.9)
     axb.set_xticks(xs)
-    axb.set_xticklabels([c[0] for c in cats])
-    axb.set_ylabel("reflective-floor demotion\n(within 400, pct pts)")
-    # Title reflects the observed direction honestly (set after means computed).
-    _p2_demotes_more = means[0] > means[1]
-    axb.set_title(
-        "(b) More demotion for claim-confirmed misinfo" if _p2_demotes_more
-        else "(b) Claim-misinfo not demoted more (small n)",
-        fontsize=9.5,
-    )
-    for xi, mi, ni in zip(xs, means, ns):
-        axb.annotate(f"n={ni}", xy=(xi, mi), xytext=(0, 4 if mi >= 0 else -12),
-                     textcoords="offset points", ha="center", fontsize=7, color="black")
+    axb.set_xticklabels([f"{c[0]}\n(n = {ni})" for c, ni in zip(cats, ns)])
+    axb.set_ylabel("Demotion (percentile points)")
+    axb.set_title("(b) Tweets rated misleading\nvs. other tweets")
     axb.grid(True, axis="y")
 
-    fig.suptitle("Reflective-floor intervention: targeting validation", fontsize=10, y=1.02)
     fig.tight_layout()
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -511,33 +425,30 @@ def make_figure(per_seed: pd.DataFrame, p2_per_tweet: pd.DataFrame, out_dir: Pat
     return [pdf, png]
 
 
-# ---- report -------------------------------------------------------------
-
-
 def write_report(metrics: dict[str, Any], path: Path) -> None:
-    p1 = metrics["prong1_targeting"]
-    p2 = metrics["prong2_claim_level"]
+    p1 = metrics["targeting_targeting"]
+    p2 = metrics["claim_level_claim_level"]
     a = p1["a_substitutability_share"]
     b = p1["b_spearman_substitutability_vs_demotion"]
     c = p1["c_quartile_contrast"]
-    d = p1["d_specificity_high_slow_contrib"]
+    d = p1["d_specificity_high_reflective_contrib"]
     ov = p2["overall_split"]
     wh = p2["within_url_high_credibility_split"]
 
     lines: list[str] = []
-    lines.append("# Solution validation — reflective-floor intervention\n")
+    lines.append("# Solution validation — reflective-threshold intervention\n")
     lines.append(
         f"Run: {pd.Timestamp.utcnow().isoformat()}  \n"
-        "Does the reflective-floor fix solve the *diagnosed pathology* "
-        "(fast-class signal substitutability amplifying low-credibility content), "
-        "or does it merely shift a group average? Two prongs: (1) targeting on the "
+        "Does the reflective-threshold fix solve the *diagnosed pathology* "
+        "(reactive-class signal substitutability amplifying low-credibility content), "
+        "or does it merely shift a group average? Two checks: (1) targeting on the "
         f"{p1['n_seeds']:,} Phase-4 seeds; (2) an independent claim-level check on "
         f"{p2['n_tweets']} LLM-labeled tweets.\n"
     )
     lines.append(
-        "**Scoring**: slow = `13.5·p_reply + 2.0·p_deep`, fast = `1.0·p_retweet + 0.5·p_like`; "
-        "reflective-floor `score = S_add · sigmoid((S_slow − 1.0)/0.5)`. "
-        "`demotion = percentile_rank(additive) − percentile_rank(reflective_floor)` "
+        "**Scoring**: reflective = `13.5·p_reply + 2.0·p_quote`, reactive = `1.0·p_retweet + 0.5·p_like`; "
+        "reflective-threshold `score = S_add · sigmoid((S_reflective − 1.0)/0.5)`. "
+        "`demotion = percentile_rank(additive) − percentile_rank(reflective_threshold)` "
         "(positive ⇒ the fix demotes the seed).\n"
     )
     sr = p1["s_add_recomputation"]
@@ -546,9 +457,9 @@ def write_report(metrics: dict[str, Any], path: Path) -> None:
         f"{sr['max_abs_error']:.2e} (matches to 1e-6: {sr['matches_to_1e-6']}).\n"
     )
 
-    lines.append("## Prong 1 — Targeting\n")
+    lines.append("## Check 1 — Targeting\n")
     lines.append(
-        f"**(a) Substitutability share by class.** Mean fast-signal share of the "
+        f"**(a) Substitutability share by class.** Mean reactive-signal share of the "
         f"additive score: low-cred = **{a['low_mean']:.4f}**, high-cred = "
         f"**{a['high_mean']:.4f}**; difference (low − high) = **{a['diff_point']:+.4f}** "
         f"(bootstrap 95% CI [{a['diff_ci_lo']:+.4f}, {a['diff_ci_hi']:+.4f}]). "
@@ -558,7 +469,7 @@ def write_report(metrics: dict[str, Any], path: Path) -> None:
     lines.append(
         f"**(b) Targeting correlation.** Spearman(substitutability_share, demotion) = "
         f"**{b['rho']:.4f}** (p = {b['p_value']:.2e}). Expectation: strong positive — "
-        f"the more fast-driven a seed, the more the fix demotes it.\n"
+        f"the more reactive-driven a seed, the more the fix demotes it.\n"
     )
     tq = c["top_quartile_demoted"]
     bq = c["bottom_quartile_demoted"]
@@ -568,19 +479,19 @@ def write_report(metrics: dict[str, Any], path: Path) -> None:
         f"low-cred fraction = **{tq['low_cred_fraction']:.3f}**. Bottom-quartile demoted "
         f"(n={bq['n']}): substitutability share = **{bq['mean_substitutability_share']:.4f}**, "
         f"low-cred fraction = **{bq['low_cred_fraction']:.3f}**. The demoted set is the "
-        f"fast-substitution set and is enriched for low-cred.\n"
+        f"reactive-substitution set and is enriched for low-cred.\n"
     )
-    hl = d["high_slow_low_cred"]
-    hh = d["high_slow_high_cred"]
+    hl = d["high_reflective_low_cred"]
+    hh = d["high_reflective_high_cred"]
     lines.append(
-        f"**(d) Specificity.** Among seeds with high slow_contrib (top tercile, "
-        f"threshold {d['slow_contrib_tercile_threshold']:.3f}, n={d['n_high_slow']}), "
+        f"**(d) Specificity.** Among seeds with high reflective_contrib (top tercile, "
+        f"threshold {d['reflective_contrib_tercile_threshold']:.3f}, n={d['n_high_reflective']}), "
         f"mean demotion: low-cred = **{hl['mean_demotion']:.4f}** (n={hl['n']}), "
         f"high-cred = **{hh['mean_demotion']:.4f}** (n={hh['n']}). Both near 0 ⇒ "
-        f"genuinely slow-validated content is not punished regardless of label.\n"
+        f"genuinely reflective-validated content is not punished regardless of label.\n"
     )
 
-    lines.append("## Prong 2 — Independent claim-level validation\n")
+    lines.append("## Check 2 — Independent claim-level validation\n")
     lines.append(
         f"Independent label `claim_misinfo` = `llm_label ∈ {{YES, UNCLEAR}}` "
         f"(false/misleading/unverified). Counts: {p2['llm_label_counts']}. "
@@ -604,7 +515,6 @@ def write_report(metrics: dict[str, Any], path: Path) -> None:
         f"_{p2['note']}_\n"
     )
 
-    # 4-5 sentence reading.
     targeting_ok = a["diff_ci_lo"] > 0 and b["rho"] > 0.3
     p2_dir = (
         ov["misinfo_true"]["mean_demotion"] > ov["misinfo_false"]["mean_demotion"]
@@ -614,31 +524,31 @@ def write_report(metrics: dict[str, Any], path: Path) -> None:
     reading = []
     reading.append(
         "The diagnosed pathology is that low-credibility content earns a larger share "
-        "of its additive score from fast/reactive (one-click) signals, and the additive "
+        "of its additive score from reactive/reactive (one-click) signals, and the additive "
         "form treats that share as substitutable for effortful endorsement."
     )
     if targeting_ok:
         reading.append(
-            f"Prong 1 confirms the fix is *targeted at exactly that pathology*: low-cred "
-            f"seeds carry a higher fast-signal share than high-cred (diff {a['diff_point']:+.4f}, "
+            f"Check 1 confirms the fix is *targeted at exactly that pathology*: low-cred "
+            f"seeds carry a higher reactive-signal share than high-cred (diff {a['diff_point']:+.4f}, "
             f"CI excludes 0), and demotion rises strongly with that share "
-            f"(Spearman rho={b['rho']:.2f}) — the most-demoted quartile is the fast-substitution "
+            f"(Spearman rho={b['rho']:.2f}) — the most-demoted quartile is the reactive-substitution "
             f"set ({tq['mean_substitutability_share']:.3f} vs {bq['mean_substitutability_share']:.3f}) "
             f"and is enriched for low-cred ({tq['low_cred_fraction']:.2f} vs {bq['low_cred_fraction']:.2f})."
         )
     else:
         reading.append(
-            f"Prong 1 is weaker than expected: substitutability diff {a['diff_point']:+.4f} "
+            f"Check 1 is weaker than expected: substitutability diff {a['diff_point']:+.4f} "
             f"(CI [{a['diff_ci_lo']:+.4f},{a['diff_ci_hi']:+.4f}]), Spearman rho={b['rho']:.2f}."
         )
     reading.append(
-        f"Critically, the specificity check shows genuinely slow-validated content is left "
-        f"alone — among high-slow_contrib seeds, demotion is ~0 for both low ({hl['mean_demotion']:.3f}) "
+        f"Critically, the specificity check shows genuinely reflective-validated content is left "
+        f"alone — among high-reflective_contrib seeds, demotion is ~0 for both low ({hl['mean_demotion']:.3f}) "
         f"and high ({hh['mean_demotion']:.3f}) credibility — so this is not a blanket low-cred penalty."
     )
     if p2_dir:
         reading.append(
-            f"Prong 2 corroborates this on an independent, non-circular claim-level label: "
+            f"Check 2 corroborates this on an independent, non-circular claim-level label: "
             f"claim-confirmed misinformation is gated lower ({ov['misinfo_true']['mean_gate']:.3f} vs "
             f"{ov['misinfo_false']['mean_gate']:.3f}) and demoted more "
             f"({ov['misinfo_true']['mean_demotion']:.2f} vs {ov['misinfo_false']['mean_demotion']:.2f}), "
@@ -646,13 +556,13 @@ def write_report(metrics: dict[str, Any], path: Path) -> None:
         )
     else:
         reading.append(
-            f"Prong 2 does NOT cleanly corroborate: claim-misinfo demotion "
+            f"Check 2 does NOT cleanly corroborate: claim-misinfo demotion "
             f"({ov['misinfo_true']['mean_demotion']:.2f}, n={ov['misinfo_true']['n']}) vs clean "
             f"({ov['misinfo_false']['mean_demotion']:.2f}) — report as inconclusive given small n."
         )
     reading.append(
-        "Together these indicate the reflective-floor intervention fixes the diagnosed mechanism "
-        "(it demotes fast-substitution content specifically) rather than just shifting a group mean."
+        "Together these indicate the reflective-threshold intervention fixes the diagnosed mechanism "
+        "(it demotes reactive-substitution content specifically) rather than just shifting a group mean."
         if targeting_ok else
         "The targeting evidence is mixed and should be read cautiously."
     )
@@ -661,9 +571,6 @@ def write_report(metrics: dict[str, Any], path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines), encoding="utf-8")
     logger.info("wrote report → %s", path)
-
-
-# ---- main ---------------------------------------------------------------
 
 
 def run(
@@ -680,23 +587,23 @@ def run(
 
     logger.info("loading diagnostic seeds: %s", diagnostic_parquet)
     diag = pd.read_parquet(diagnostic_parquet)
-    prong1, per_seed = run_prong1(diag, rng)
+    targeting, per_seed = run_targeting(diag, rng)
 
     logger.info("loading claim-level sample: %s", claim_parquet)
     claim = pd.read_parquet(claim_parquet)
-    prong2, p2_per_tweet = run_prong2(claim, config_path)
+    claim_level, p2_per_tweet = run_claim_level(claim, config_path)
 
     metrics: dict[str, Any] = {
         "meta": {
             "seed": SEED,
-            "weights": {"reply": W_REPLY, "deep": W_DEEP, "retweet": W_RETWEET, "like": W_LIKE},
-            "reflective_floor": {"floor": FLOOR, "scale": FLOOR_SCALE},
+            "weights": {"reply": W_REPLY, "quote": W_QUOTE, "retweet": W_RETWEET, "like": W_LIKE},
+            "reflective_threshold": {"threshold": THRESHOLD, "scale": THRESHOLD_SCALE},
             "diagnostic_parquet": str(diagnostic_parquet.relative_to(ROOT)),
             "claim_parquet": str(claim_parquet.relative_to(ROOT)),
             "config_path": str(config_path.relative_to(ROOT)),
         },
-        "prong1_targeting": prong1,
-        "prong2_claim_level": prong2,
+        "targeting_targeting": targeting,
+        "claim_level_claim_level": claim_level,
     }
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -705,13 +612,13 @@ def run(
     )
     logger.info("wrote metrics → %s", out_dir / "validation_metrics.json")
 
-    per_seed[["substitutability_share", "demotion", "slow_contrib", "credibility_label"]].assign(
+    per_seed[["substitutability_share", "demotion", "reflective_contrib", "credibility_label"]].assign(
         id_str=per_seed["id_str"],
-        fast_contrib=per_seed["fast_contrib"],
+        reactive_contrib=per_seed["reactive_contrib"],
         score_additive=per_seed["score_additive"],
-        score_reflective_floor=per_seed["score_reflective_floor"],
+        score_reflective_threshold=per_seed["score_reflective_threshold"],
         rank_additive=per_seed["rank_additive"],
-        rank_reflective_floor=per_seed["rank_reflective_floor"],
+        rank_reflective_threshold=per_seed["rank_reflective_threshold"],
     ).to_parquet(out_dir / "targeting_per_seed.parquet", index=False)
     logger.info("wrote per-seed → %s", out_dir / "targeting_per_seed.parquet")
 
@@ -722,7 +629,7 @@ def run(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser()
     p.add_argument("--diagnostic", type=Path, default=DIAGNOSTIC_PARQUET)
     p.add_argument("--claim", type=Path, default=CLAIM_PARQUET)
     p.add_argument("--config", type=Path, default=PHASE4_CONFIG)

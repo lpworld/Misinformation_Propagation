@@ -1,40 +1,3 @@
-"""Model-class robustness — MaskNet vs MLP vs feature-token Transformer.
-
-The 2026 open-source release of the X algorithm replaced the MaskNet-style
-Heavy Ranker with a transformer prediction stack while keeping the additive
-score aggregation. Referee-facing question: does the architectural-property
-signature (ablated < 0, retuned > 0 on the score-level contrast) depend on
-the prediction model's architecture class?
-
-Protocol mirrors RB4 (``analysis/run_feature_subset_sweep.py``) with the
-model class as the swept axis instead of the feature subset: identical
-training recipe (seed 1337, 5 epochs, batch 4096, Adam 1e-3, BCE per head,
-90/10 split), identical stratified Phase-4 seed pool, identical paired
-score-level bootstrap. All 18 features throughout.
-
-Classes:
-
-* **masknet** — the paper's canonical architecture (anchor; must reproduce
-  the RB4 ``full`` row).
-* **mlp** — the Phase-2 stub (shared-body MLP), the simplest class.
-* **transformer** — a feature-token transformer: each feature becomes a
-  learned token (per-feature affine embedding of its value), a CLS token is
-  prepended, a 2-layer TransformerEncoder attends over the 19 tokens, and
-  the CLS output feeds the four sigmoid heads. This is an
-  architecture-class probe in the direction of the 2026 stack, not a
-  reconstruction of it (the production model attends over user engagement
-  *sequences*, which the USC schema cannot supply).
-
-Run (repo root)::
-
-    .venv\\Scripts\\python.exe -m analysis.run_model_class_sweep
-
-Outputs:
-
-* ``data/processed/phase5_extra/model_classes/model_classes_metrics.json``
-* ``paper/model_class_report.md``
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -71,7 +34,6 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class FeatureTokenTransformer(nn.Module):
-    """Feature-token transformer with CLS pooling and per-head sigmoid heads."""
 
     def __init__(
         self, n_features: int, *, d_model: int = 32, n_heads: int = 4,
@@ -80,7 +42,6 @@ class FeatureTokenTransformer(nn.Module):
     ) -> None:
         super().__init__()
         self.n_features = n_features
-        # Per-feature affine value embedding: token_i = value_i * w_i + b_i.
         self.value_weight = nn.Parameter(torch.randn(n_features, d_model) * 0.02)
         self.value_bias = nn.Parameter(torch.zeros(n_features, d_model))
         self.cls = nn.Parameter(torch.zeros(1, 1, d_model))
@@ -93,7 +54,6 @@ class FeatureTokenTransformer(nn.Module):
         self.heads = nn.ModuleDict({name: nn.Linear(d_model, 1) for name in head_names})
 
     def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
-        # x: (B, n_features) -> tokens (B, n_features, d_model)
         tokens = x.unsqueeze(-1) * self.value_weight + self.value_bias
         cls = self.cls.expand(x.shape[0], -1, -1)
         h = self.encoder(torch.cat([cls, tokens], dim=1))
@@ -197,7 +157,7 @@ def run(config_path: Path) -> None:
 
     out_dir = ROOT / "data" / "processed" / "phase5_extra" / "model_classes"
     out_dir.mkdir(parents=True, exist_ok=True)
-    report_path = ROOT / "paper" / "model_class_report.md"
+    report_path = ROOT / "reports" / "model_class_report.md"
 
     df = pd.read_parquet(ROOT / cfg["data"]["part_parquet"])
     df = add_labels(
@@ -211,7 +171,7 @@ def run(config_path: Path) -> None:
     high_mask = labels == HIGH
 
     scoring_cfgs = make_default_configs()
-    regimes = ("additive", "ablated", "additive_retuned")
+    regimes = ("additive", "multiplicative", "additive_reweighted")
 
     results: dict[str, Any] = {"classes": {}}
     for model_class in ("masknet", "mlp", "transformer"):
@@ -245,12 +205,12 @@ def run(config_path: Path) -> None:
             "score_contrast": contrasts,
         }
         logger.info(
-            "  ablated %.4f [%.4f, %.4f] | retuned %.4f [%.4f, %.4f]",
-            contrasts["ablated"]["diff_point"],
-            contrasts["ablated"]["diff_ci_lo"], contrasts["ablated"]["diff_ci_hi"],
-            contrasts["additive_retuned"]["diff_point"],
-            contrasts["additive_retuned"]["diff_ci_lo"],
-            contrasts["additive_retuned"]["diff_ci_hi"],
+            "  multiplicative %.4f [%.4f, %.4f] | reweighted %.4f [%.4f, %.4f]",
+            contrasts["multiplicative"]["diff_point"],
+            contrasts["multiplicative"]["diff_ci_lo"], contrasts["multiplicative"]["diff_ci_hi"],
+            contrasts["additive_reweighted"]["diff_point"],
+            contrasts["additive_reweighted"]["diff_ci_lo"],
+            contrasts["additive_reweighted"]["diff_ci_hi"],
         )
 
     (out_dir / "model_classes_metrics.json").write_text(
@@ -265,11 +225,11 @@ def write_report(results: dict, path: Path) -> None:
         f"Run: {pd.Timestamp.utcnow().isoformat()}\n",
         "Score-level paired bootstrap on regime-vs-additive contrasts with the "
         "prediction-model architecture class as the swept axis (all 18 "
-        "features, RB4 protocol otherwise unchanged). The transformer row is "
+        "features, feature-subset protocol otherwise unchanged). The transformer row is "
         "an architecture-class probe in the direction of the 2026 X stack, "
         "not a reconstruction of it. Sign of the score contrast tracks the "
-        "audience_reach sign under fixed calibration.\n",
-        "| class | params | AUC reply / retweet / like / deep | ablated score-contrast vs additive | retuned score-contrast vs additive |",
+        "exposure sign under fixed calibration.\n",
+        "| class | params | AUC reply / retweet / like / quote | multiplicative score-contrast vs additive | reweighted score-contrast vs additive |",
         "|---|---|---|---|---|",
     ]
 
@@ -280,20 +240,20 @@ def write_report(results: dict, path: Path) -> None:
     n_sig = 0
     for name, blob in results["classes"].items():
         a = blob["auc"]
-        cab = blob["score_contrast"]["ablated"]
-        cre = blob["score_contrast"]["additive_retuned"]
+        cab = blob["score_contrast"]["multiplicative"]
+        cre = blob["score_contrast"]["additive_reweighted"]
         if cab["diff_ci_hi"] < 0 and cre["diff_ci_lo"] > 0:
             n_sig += 1
         L.append(
             f"| `{name}` | {blob['n_params']:,} | "
             f"{a['auc_reply']:.3f} / {a['auc_retweet']:.3f} / "
-            f"{a['auc_like']:.3f} / {a['auc_deep']:.3f} | "
+            f"{a['auc_like']:.3f} / {a['auc_quote']:.3f} | "
             f"{_fmt(cab)} | {_fmt(cre)} |"
         )
     L.append("")
     L.append(
-        f"**Summary:** the architectural-property signature (ablated CI below "
-        f"zero, retuned CI above zero) holds in **{n_sig}/"
+        f"**Summary:** the architectural-property signature (multiplicative CI below "
+        f"zero, reweighted CI above zero) holds in **{n_sig}/"
         f"{len(results['classes'])}** model classes.\n"
     )
     path.write_text("\n".join(L), encoding="utf-8")

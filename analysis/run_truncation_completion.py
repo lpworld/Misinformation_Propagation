@@ -1,63 +1,3 @@
-"""Truncation-sensitivity completion — referee item E3.
-
-The manuscript applies a body-truncation sensitivity check (cap the
-per-cascade replicate-mean ``cascade_size`` at quantiles of the *observed*
-aggregate-engagement distribution, winsorize, paired bootstrap on the capped
-values — ``analysis/run_truncation_sensitivity.py``) to the headline
-``cascade_size`` contrast (ablated vs additive) only. A referee notes the
-check was never applied to:
-
-(a) the **reflective_floor** regime's ``cascade_size`` contrast vs additive —
-    the strongest variant and the paper's prescription; and
-(b) **Sweep 7** (enlarged training corpus: parts_1_2 and parts_1_to_5) —
-    its ``cascade_size`` contrasts (ablated vs additive).
-
-This script closes both gaps using the **identical** procedure and truncation
-grid: it imports the winsorize/bootstrap machinery directly from
-``analysis.run_truncation_sensitivity`` (no re-implementation), uses the same
-pre-specified quantiles {p50, p75, p90, p95, p99} of the observed
-``replyCount + retweetCount + quoteCount`` per-conversation distribution
-(part_1), truncates AFTER replicate-averaging, and re-seeds the bootstrap per
-quantile as ``default_rng(seed + int(q))``.
-
-Data sources (no new experimental simulation):
-
-* **reflective_floor** — cached per-cascade frame
-  ``data/processed/phase5_extra/composed_prong3/per_cascade.parquet``
-  (regimes ``additive`` + ``reflective_floor`` among others; same Phase-4
-  seeds/calibration/replicate structure; anchor-checked at write time).
-* **Sweep 7** — the original RB3 run (``analysis/run_phase5_extra.py``)
-  persisted only the aggregate contrasts, not the per-cascade frames. The
-  frames are **deterministically re-materialized** here: same cached rankers
-  (``phase5_extra/ranker_parts_1_2``, ``ranker_parts_1_to_5``), same eval
-  data (part_1), same seeds (stratified, seed=1337), same calibration, and
-  the simulator's per-(regime, replicate) RNG is ``default_rng(1337 + rep)``
-  — independent of which other regimes run. This is a regeneration of an
-  unpersisted intermediate, not a new experiment; fidelity is VERIFIED by
-  requiring the untruncated cascade_size and audience_reach contrast point
-  estimates to match the cached Sweep-7 JSON to < 1e-6 before any truncation
-  cell is reported. Ranker inference is attempted on CPU first and then CUDA
-  (the original RB3 run inferred on CUDA for rankers it trained in-process
-  and on CPU for checkpoint-loaded ones; float32 device rounding shifts the
-  contrasts by ~1e-5, which the gate distinguishes). Frames are cached under
-  the output dir only after passing the gate, so reruns are read-only.
-
-Pre-specification: the quantile grid is fixed (identical to the headline
-check); whatever each cell shows — survives, weakens, or goes null — is
-reported. The headline's own pattern (null under body-truncation, conceded
-in the paper) is the reporting standard here too.
-
-Run (Windows, repo root, project venv)::
-
-    .venv\\Scripts\\python.exe -m analysis.run_truncation_completion
-
-Outputs:
-
-* ``data/processed/phase5_extra/truncation_completion/results.json``
-* ``data/processed/phase5_extra/truncation_completion/sweep7_<run>_per_cascade.parquet``
-* ``paper/truncation_completion_report.md``
-"""
-
 from __future__ import annotations
 
 import json
@@ -96,22 +36,20 @@ logger = logging.getLogger("truncation_completion")
 
 ROOT = Path(__file__).resolve().parents[1]
 SEED = 1337
-QUANTILES = (50.0, 75.0, 90.0, 95.0, 99.0)   # identical to the headline check
-N_BOOTSTRAP = 1000                            # identical to the headline check
+QUANTILES = (50.0, 75.0, 90.0, 95.0, 99.0)
+N_BOOTSTRAP = 1000
 
 OBSERVED_PARQUET = ROOT / "data" / "processed" / "part_1.parquet"
-COMPOSED_PRONG3_PC = (
-    ROOT / "data" / "processed" / "phase5_extra" / "composed_prong3" / "per_cascade.parquet"
+COMPOSED_PROPAGATION_PC = (
+    ROOT / "data" / "processed" / "phase5_extra" / "composed_propagation" / "per_cascade.parquet"
 )
 PHASE5_EXTRA_METRICS = (
     ROOT / "data" / "processed" / "phase5_extra" / "phase5_extra_metrics.json"
 )
 PHASE5_EXTRA_CONFIG = ROOT / "configs" / "experiment_phase5_extra.yaml"
 OUT_DIR = ROOT / "data" / "processed" / "phase5_extra" / "truncation_completion"
-REPORT_MD = ROOT / "paper" / "truncation_completion_report.md"
+REPORT_MD = ROOT / "reports" / "truncation_completion_report.md"
 
-# Fidelity tolerance for the deterministic Sweep-7 re-materialization: the
-# untruncated contrast point estimates must match the cached RB3 JSON values.
 SWEEP7_MATCH_TOL = 1e-6
 
 
@@ -127,8 +65,6 @@ def _timed(label: str, timings: dict[str, float]) -> Iterator[None]:
         logger.info("+ %s - %.2fs", label, dt)
 
 
-# ---- shared truncation runner -------------------------------------------
-
 def truncation_cells(
     labeled_pc: pd.DataFrame,
     *,
@@ -138,13 +74,6 @@ def truncation_cells(
     seed: int = SEED,
     n_bootstrap: int = N_BOOTSTRAP,
 ) -> dict[str, Any]:
-    """Run the identical truncation procedure on one (regime_b vs regime_a) pair.
-
-    ``labeled_pc`` must contain exactly the per-cascade long frame (one row
-    per regime x replicate x cascade) restricted to LOW/HIGH labels, with
-    both regimes present. Returns baseline (untruncated) contrast plus one
-    cell per pre-specified quantile.
-    """
     regimes = (regime_a, regime_b)
     wide = replicate_mean_wide(
         labeled_pc, metric_col_expr=_cascade_size_expr, regimes=regimes,
@@ -188,8 +117,6 @@ def truncation_cells(
     }
 
 
-# ---- Sweep-7 per-cascade re-materialization ------------------------------
-
 def _sweep7_per_cascade(
     *,
     run_name: str,
@@ -200,22 +127,6 @@ def _sweep7_per_cascade(
     cfg: dict[str, Any],
     device: str,
 ) -> pd.DataFrame:
-    """Deterministically regenerate the Sweep-7 per-cascade frame for one run.
-
-    Mirrors ``analysis.run_phase5._run_variant`` (same calibration recipe,
-    SimConfig, replicate seeds) but keeps the per-cascade frame. Only the
-    ``additive`` and ``ablated`` regimes are simulated — the simulator RNG is
-    seeded per (replicate) independently of the regime set, so omitting
-    ``additive_retuned`` leaves these two regimes bit-identical to the
-    original RB3 run.
-
-    ``device`` selects where ranker inference runs. The original RB3 run
-    inferred on whatever device the model happened to be on: CPU for rankers
-    loaded from a checkpoint, CUDA for rankers trained in-process. Float32
-    inference differs between the two by ~2e-7 in the head probabilities,
-    which shifts contrast point estimates by ~1e-5 — enough to fail the
-    fidelity gate. The driver tries CPU first, then CUDA.
-    """
     import torch
 
     model, scaler, _meta = load_ranker(ranker_dir)
@@ -246,7 +157,7 @@ def _sweep7_per_cascade(
         dispersion_r=calib.dispersion_r,
         seed=SEED,
     )
-    scoring_configs = {k: sc_full[k] for k in ("additive", "ablated")}
+    scoring_configs = {k: sc_full[k] for k in ("additive", "multiplicative")}
     ablation = run_ablation(
         seeds=seeds, user_pool=pd.DataFrame(), ranker=model, scaler=scaler,
         scoring_configs=scoring_configs, sim_config=sim_cfg,
@@ -263,7 +174,6 @@ def _sweep7_per_cascade(
 def _point_contrast(
     labeled_pc: pd.DataFrame, *, regime_a: str, regime_b: str, metric_expr,
 ) -> float:
-    """Deterministic (no-bootstrap) gap-of-gaps point estimate."""
     wide = replicate_mean_wide(
         labeled_pc, metric_col_expr=metric_expr, regimes=(regime_a, regime_b),
     )
@@ -274,15 +184,12 @@ def _point_contrast(
     return float(gap_b - gap_a)
 
 
-# ---- driver ---------------------------------------------------------------
-
 def run() -> dict[str, Any]:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     timings: dict[str, float] = {}
     cfg = yaml.safe_load(PHASE5_EXTRA_CONFIG.read_text(encoding="utf-8"))
     assert int(cfg["random_seed"]) == SEED
 
-    # --- observed cap distribution (identical source to the headline check)
     with _timed("observed cap distribution (part_1)", timings):
         obs_df = pd.read_parquet(OBSERVED_PARQUET, columns=[
             "conversationId", "replyCount", "retweetCount", "quoteCount",
@@ -306,20 +213,18 @@ def run() -> dict[str, Any]:
         },
     }
 
-    # --- (a) reflective_floor vs additive --------------------------------
-    with _timed("(a) reflective_floor vs additive (composed_prong3 cache)", timings):
-        pc_rf = pd.read_parquet(COMPOSED_PRONG3_PC)
+    with _timed("(a) reflective_threshold vs additive (composed_propagation cache)", timings):
+        pc_rf = pd.read_parquet(COMPOSED_PROPAGATION_PC)
         pc_rf = pc_rf[
-            pc_rf["regime"].isin(["additive", "reflective_floor"])
+            pc_rf["regime"].isin(["additive", "reflective_threshold"])
             & pc_rf["credibility_label"].isin([LOW, HIGH])
         ].copy()
-        results["reflective_floor"] = truncation_cells(
+        results["reflective_threshold"] = truncation_cells(
             pc_rf,
-            regime_a="additive", regime_b="reflective_floor",
+            regime_a="additive", regime_b="reflective_threshold",
             obs_cascade_size=obs_cascade_size,
         )
 
-    # --- (b) Sweep 7: enlarged training corpus ---------------------------
     cached_rb3 = {
         c["run"]: c
         for c in json.loads(PHASE5_EXTRA_METRICS.read_text(encoding="utf-8"))
@@ -340,11 +245,11 @@ def run() -> dict[str, Any]:
     for run_spec in cfg["sweeps"]["enlarged_training"]["runs"]:
         name = str(run_spec["name"])
         if name not in cached_rb3:
-            logger.warning("skipping Sweep-7 run %s (not in cached RB3 results)", name)
+            logger.warning("skipping Check-7 run %s (not in cached results of Check 7)", name)
             continue
-        with _timed(f"(b) Sweep 7 [{name}]", timings):
-            cs_cached = float(cached_rb3[name]["cascade_size_ablated"]["diff_point"])
-            ar_cached = float(cached_rb3[name]["audience_reach_ablated"]["diff_point"])
+        with _timed(f"(b) Check 7 [{name}]", timings):
+            cs_cached = float(cached_rb3[name]["cascade_size_multiplicative"]["diff_point"])
+            ar_cached = float(cached_rb3[name]["exposure_multiplicative"]["diff_point"])
             cache_path = OUT_DIR / f"sweep7_{name}_per_cascade.parquet"
 
             labeled7: pd.DataFrame | None = None
@@ -357,9 +262,6 @@ def run() -> dict[str, Any]:
             else:
                 candidates = []
 
-            # Try CPU inference first, then CUDA (original RB3 inferred on
-            # CUDA for rankers trained in-process; float32 device rounding
-            # shifts contrasts by ~1e-5).
             attempt_iter = iter(["cpu", "cuda"])
             while True:
                 if candidates:
@@ -378,11 +280,11 @@ def run() -> dict[str, Any]:
                     )
                 cand = pc7[pc7["credibility_label"].isin([LOW, HIGH])].copy()
                 cs_point = _point_contrast(
-                    cand, regime_a="additive", regime_b="ablated",
+                    cand, regime_a="additive", regime_b="multiplicative",
                     metric_expr=_cascade_size_expr,
                 )
                 ar_point = _point_contrast(
-                    cand, regime_a="additive", regime_b="ablated",
+                    cand, regime_a="additive", regime_b="multiplicative",
                     metric_expr=lambda f: f["total_exposures"].to_numpy(np.float64),
                 )
                 cs_ok = abs(cs_point - cs_cached) < SWEEP7_MATCH_TOL
@@ -397,8 +299,8 @@ def run() -> dict[str, Any]:
                     fidelity = {
                         "cascade_size_point": cs_point,
                         "cascade_size_cached": cs_cached,
-                        "audience_reach_point": ar_point,
-                        "audience_reach_cached": ar_cached,
+                        "exposure_point": ar_point,
+                        "exposure_cached": ar_cached,
                         "tolerance": SWEEP7_MATCH_TOL,
                         "inference_device": provenance,
                         "ok": True,
@@ -411,14 +313,14 @@ def run() -> dict[str, Any]:
 
             if labeled7 is None or fidelity is None:
                 raise RuntimeError(
-                    f"Sweep-7 regeneration for {name!r} does not match cached RB3 "
+                    f"Check-7 regeneration for {name!r} does not match cached Check-7 "
                     f"contrasts on either inference device. The frame is NOT the "
                     f"original run — stop."
                 )
 
             entry = truncation_cells(
                 labeled7,
-                regime_a="additive", regime_b="ablated",
+                regime_a="additive", regime_b="multiplicative",
                 obs_cascade_size=obs_cascade_size,
             )
             entry["fidelity"] = fidelity
@@ -434,8 +336,6 @@ def run() -> dict[str, Any]:
     write_report(results)
     return results
 
-
-# ---- report ---------------------------------------------------------------
 
 def _cell_rows(entry: dict[str, Any]) -> list[str]:
     rows: list[str] = []
@@ -460,7 +360,6 @@ def _cell_rows(entry: dict[str, Any]) -> list[str]:
 
 
 def _survival(entry: dict[str, Any]) -> tuple[list[float], list[float]]:
-    """Quantiles where the truncated CI is strictly < 0, and where it overlaps 0."""
     survive, null = [], []
     for q in sorted(entry["truncated"], key=float):
         t = entry["truncated"][q]
@@ -471,7 +370,7 @@ def _survival(entry: dict[str, Any]) -> tuple[list[float], list[float]]:
 def write_report(results: dict[str, Any]) -> None:
     meta = results["meta"]
     L: list[str] = []
-    L.append("# Truncation-sensitivity completion (referee item E3)\n")
+    L.append("# Truncation-sensitivity completion\n")
     L.append(f"Run: {pd.Timestamp.utcnow().isoformat()}  ")
     L.append(
         f"Seed: {meta['seed']} | quantiles: {meta['quantiles']} | "
@@ -479,10 +378,10 @@ def write_report(results: dict[str, Any]) -> None:
     )
     L.append(
         "**Question.** The body-truncation sensitivity check applied to the "
-        "headline `cascade_size` contrast (ablated vs additive; result: null "
+        "main `cascade_size` contrast (multiplicative vs additive; result: null "
         "under body-truncation, conceded in the paper) was never applied to "
-        "(a) the `reflective_floor` regime — the strongest variant and the "
-        "paper's prescription — or (b) Sweep 7 (enlarged training corpus). "
+        "(a) the `reflective_threshold` regime — the strongest variant and the "
+        "paper's prescription — or (b) Check 7 (enlarged training corpus). "
         "This run applies the **identical** procedure (functions imported from "
         "`analysis/run_truncation_sensitivity.py`; same observed-quantile cap "
         "grid, same winsorize-after-replicate-mean ordering, same per-quantile "
@@ -502,12 +401,11 @@ def write_report(results: dict[str, Any]) -> None:
     )
     sep = "|---|---|---|---|---|---|---|---|"
 
-    # (a)
-    rf = results["reflective_floor"]
-    L.append("## (a) `reflective_floor` − `additive`, cascade_size\n")
+    rf = results["reflective_threshold"]
+    L.append("## (a) `reflective_threshold` − `additive`, cascade_size\n")
     L.append(
-        "Source: cached per-cascade frame from the composed-Prong-3 run "
-        "(`data/processed/phase5_extra/composed_prong3/per_cascade.parquet`; "
+        "Source: cached per-cascade frame from the composed-Check-3 run "
+        "(`data/processed/phase5_extra/composed_propagation/per_cascade.parquet`; "
         "same Phase-4 seeds, calibration, and 100-replicate structure).\n"
     )
     L.append(header)
@@ -519,15 +417,14 @@ def write_report(results: dict[str, Any]) -> None:
         f"overlaps 0 at {n or 'none'}.\n"
     )
 
-    # (b)
-    L.append("## (b) Sweep 7 (enlarged training corpus): `ablated` − `additive`, cascade_size\n")
+    L.append("## (b) Check 7 (enlarged training corpus): `multiplicative` − `additive`, cascade_size\n")
     L.append(
         "Per-cascade frames deterministically re-materialized from the cached "
-        "Sweep-7 rankers (same seeds, calibration recipe, and per-replicate "
-        "RNG as the original RB3 run; the harness seeds each replicate "
+        "Check-7 rankers (same seeds, calibration recipe, and per-replicate "
+        "RNG as the original run of Check 7; the harness seeds each replicate "
         "independently of the regime set). **Fidelity gate:** the untruncated "
-        "cascade_size and audience_reach contrast point estimates must match "
-        "the cached Sweep-7 JSON to < 1e-6 — both runs passed (exact values "
+        "cascade_size and exposure contrast point estimates must match "
+        "the cached Check-7 JSON to < 1e-6 — both runs passed (exact values "
         "in `results.json`); otherwise this script aborts.\n"
     )
     for name, entry in results["sweep7"].items():
@@ -536,10 +433,10 @@ def write_report(results: dict[str, Any]) -> None:
         L.append(
             f"Fidelity: CS point {f['cascade_size_point']:+.6f} vs cached "
             f"{f['cascade_size_cached']:+.6f}; AR point "
-            f"{f['audience_reach_point']:+.6f} vs cached "
-            f"{f['audience_reach_cached']:+.6f} — **match** "
+            f"{f['exposure_point']:+.6f} vs cached "
+            f"{f['exposure_cached']:+.6f} — **match** "
             f"(ranker inference device: {f['inference_device']}; the original "
-            f"RB3 run inferred on CUDA for rankers trained in-process and CPU "
+            f"The run of Check 7 inferred on CUDA for rankers trained in-process and CPU "
             f"for checkpoint-loaded ones).\n"
         )
         L.append(header)
@@ -551,19 +448,18 @@ def write_report(results: dict[str, Any]) -> None:
             f"overlaps 0 at {n or 'none'}.\n"
         )
 
-    # Reading
     L.append("## Reading\n")
     L.append(
         "*Degenerate cell:* the p50 cap is 0 (the median observed "
         "conversation has zero aggregate engagement), so every value is "
         "winsorized to 0 and the p50 contrast is identically zero by "
-        "construction in **all** configurations — including the headline's "
+        "construction in **all** configurations — including the main result's "
         "own truncation table. p50 is reported for grid completeness but "
         "carries no information; the informative body cells are p75–p95.\n"
     )
     L.append(
-        "*Headline reference (from the original "
-        "`paper/phase4_truncation_sensitivity.md`):* the ablated-vs-additive "
+        "*Main reference (from the original "
+        "`reports/phase4_truncation_sensitivity.md`):* the multiplicative-vs-additive "
         "Phase-4 contrast was strictly < 0 only at p95 "
         "(−0.124 [−0.212, −0.033]) and overlapped zero at p75, p90, and "
         "p99 — the body-truncation null the paper concedes.\n"
@@ -571,7 +467,7 @@ def write_report(results: dict[str, Any]) -> None:
     rf_s, rf_n = _survival(rf)
     b = rf["baseline_untruncated"]
     L.append(
-        f"- **reflective_floor:** untruncated contrast {b['diff_point']:+.2f} "
+        f"- **reflective_threshold:** untruncated contrast {b['diff_point']:+.2f} "
         f"[{b['diff_ci_lo']:+.2f}, {b['diff_ci_hi']:+.2f}]. Under truncation "
         f"it is strictly negative at {len(rf_s)}/{len(meta['quantiles'])} "
         f"quantiles ({rf_s or '—'}) and overlaps zero at {rf_n or '—'}."
@@ -580,18 +476,18 @@ def write_report(results: dict[str, Any]) -> None:
         s7, n7 = _survival(entry)
         b7 = entry["baseline_untruncated"]
         L.append(
-            f"- **Sweep 7 / {name}:** untruncated contrast {b7['diff_point']:+.2f} "
+            f"- **Check 7 / {name}:** untruncated contrast {b7['diff_point']:+.2f} "
             f"[{b7['diff_ci_lo']:+.2f}, {b7['diff_ci_hi']:+.2f}]. Strictly "
             f"negative at {len(s7)}/{len(meta['quantiles'])} truncation "
             f"quantiles ({s7 or '—'}); overlaps zero at {n7 or '—'}."
         )
     L.append(
-        "\nThe reporting standard is the same as for the headline metric: a "
+        "\nThe reporting standard is the same as for the main metric: a "
         "cell that overlaps zero under body-truncation means the cascade_size "
         "evidence in that configuration rests on the simulator's poorly "
         "calibrated tail and should not be cited as body-robust. Cells that "
         "remain strictly negative at p75–p90 are robust in the regime where "
-        "the simulator is well calibrated. The `audience_reach` contrast — "
+        "the simulator is well calibrated. The `exposure` contrast — "
         "the architectural-claim signature — is unaffected by this analysis "
         "(it has no observed-side cap analog and was already strictly "
         "negative; see the original truncation report).\n"

@@ -1,21 +1,3 @@
-"""Phase 3 driver: train MaskNet on the cleaned USC corpus, with explicit
-per-step timing.
-
-Designed to diagnose and unblock the prior 10-hour-no-output hang. Each step
-is timed and logged; if anything stalls, the timing breakdown will point at
-the offending step instead of leaving us guessing.
-
-Run::
-
-    uv run python -m analysis.run_phase3 --config configs/experiment_phase3_smoke.yaml
-    uv run python -m analysis.run_phase3 --config configs/experiment_phase3_full.yaml
-
-Phase 3 scope per the design specification is broader than just training (also: scale users,
-add Stage 1 metrics, run validation). This driver currently covers the
-training half; simulation/validation is wired in once training is confirmed
-sound.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -44,7 +26,6 @@ def _load_config(path: Path) -> dict[str, Any]:
 
 
 def _rel_to_root(path: Path) -> str:
-    """Path relative to project root if possible, else the absolute path."""
     try:
         return str(Path(path).resolve().relative_to(ROOT))
     except ValueError:
@@ -89,7 +70,6 @@ def run(config_path: Path) -> None:
     ranker_dir = out_dir / cfg["artifacts"]["ranker_subdir"]
     report_path = ROOT / cfg["artifacts"]["report_path"]
 
-    # Environment snapshot — useful when comparing CPU vs CUDA runs.
     logger.info(
         "torch=%s cuda_available=%s device_requested=%s",
         torch.__version__, torch.cuda.is_available(),
@@ -98,16 +78,11 @@ def run(config_path: Path) -> None:
     if torch.cuda.is_available():
         logger.info("cuda device: %s", torch.cuda.get_device_name(0))
 
-    # --- 1. data -------------------------------------------------------
     parquet = ROOT / cfg["data"]["part_parquet"]
     with _timed(f"load parquet ({parquet.name})", timings):
         df = pd.read_parquet(parquet)
         logger.info("  loaded %s rows × %s cols", f"{len(df):,}", len(df.columns))
 
-    # --- 2. feature-extraction probe on full corpus --------------------
-    # The prior hang most likely happened inside extract_features (in
-    # particular pd.to_datetime on user_created_at over 1M rows). Time
-    # this step independently before committing to a full training run.
     if cfg.get("diagnostics", {}).get("feature_probe_full_corpus", False):
         with _timed(f"extract_features probe ({len(df):,} rows)", timings):
             X_probe = extract_features(df)
@@ -117,7 +92,6 @@ def run(config_path: Path) -> None:
             )
             del X_probe
 
-    # --- 3. train ------------------------------------------------------
     train_cfg = _make_train_config(cfg)
     logger.info(
         "training: kind=%s device=%s max_rows=%s epochs=%d batch=%d",
@@ -130,7 +104,6 @@ def run(config_path: Path) -> None:
         save_ranker(result, ranker_dir)
         logger.info("  saved to %s", ranker_dir)
 
-    # --- 4. report -----------------------------------------------------
     write_report(
         config_path=config_path,
         cfg=cfg,
@@ -154,7 +127,6 @@ def run(config_path: Path) -> None:
     logger.info("wrote metrics to %s", out_dir / "phase3_metrics.json")
     logger.info("wrote report to %s", report_path)
 
-    # Final timing summary, easy to eyeball in the terminal.
     logger.info("=== timing summary ===")
     for label, dt in timings.items():
         logger.info("  %-50s %8.2fs", label, dt)
@@ -197,7 +169,7 @@ def write_report(
     lines.append("```")
     for rec in history:
         parts = [f"epoch={rec['epoch']:>2}"]
-        for k in ("train_loss", "auc_reply", "auc_retweet", "auc_like", "auc_deep", "elapsed_s"):
+        for k in ("train_loss", "auc_reply", "auc_retweet", "auc_like", "auc_quote", "elapsed_s"):
             if k in rec:
                 parts.append(f"{k}={rec[k]:.4f}")
         lines.append("  " + "  ".join(parts))

@@ -1,17 +1,3 @@
-"""Domain-based credibility labeling against Iffy+ (low-cred) and a curated
-mainstream list (high-cred).
-
-A tweet is labeled by the set of registered domains in its ``link_urls``:
-
-- All matched domains in Iffy+    → ``low_credibility``
-- All matched domains in mainstream → ``high_credibility``
-- Mix of both                    → ``mixed``
-- No URLs / no list matches     → ``None`` (unlabeled)
-
-This approximates "low-credibility *source*" rather than "false claim" —
-state explicitly in the paper (per the design specification §Labeling).
-"""
-
 from __future__ import annotations
 
 import logging
@@ -27,13 +13,10 @@ LOW_CRED = "low_credibility"
 HIGH_CRED = "high_credibility"
 MIXED = "mixed"
 
-# Use an offline tldextract — avoid hitting the network during runs.
-# The bundled suffix list is current enough for our purposes.
 _extractor = tldextract.TLDExtract(suffix_list_urls=())
 
 
 def load_iffy_domains(path: str | Path) -> set[str]:
-    """Read the Iffy+ CSV and return the set of registered domains, lowercased."""
     df = pd.read_csv(path)
     if "Domain" not in df.columns:
         raise ValueError(f"expected 'Domain' column in {path}, got {list(df.columns)}")
@@ -44,7 +27,6 @@ def load_iffy_domains(path: str | Path) -> set[str]:
 
 
 def load_mainstream_domains(path: str | Path) -> set[str]:
-    """Read the curated mainstream-domain text file (one domain per line, ``#`` comments)."""
     out: set[str] = set()
     for raw_line in Path(path).read_text(encoding="utf-8").splitlines():
         line = raw_line.split("#", 1)[0].strip().lower()
@@ -54,7 +36,6 @@ def load_mainstream_domains(path: str | Path) -> set[str]:
 
 
 def url_to_registered_domain(url: str) -> str:
-    """Extract registered domain (e.g., ``foo.example.co.uk`` → ``example.co.uk``)."""
     if not isinstance(url, str) or not url:
         return ""
     e = _extractor(url)
@@ -68,13 +49,6 @@ def label_urls(
     iffy: set[str],
     mainstream: set[str],
 ) -> str | None:
-    """Label one tweet given its expanded URLs.
-
-    Returns ``None`` when no URLs are present, or none match either list.
-
-    Accepts list, tuple, or numpy array of URLs (parquet round-trips lists
-    as numpy arrays, so we use ``len`` rather than truth-testing).
-    """
     if urls is None:
         return None
     try:
@@ -102,7 +76,6 @@ def add_labels(
     mainstream_path: str | Path,
     url_col: str = "link_urls",
 ) -> pd.DataFrame:
-    """Return a copy of ``df`` with a ``credibility_label`` column added."""
     iffy = load_iffy_domains(iffy_path)
     mainstream = load_mainstream_domains(mainstream_path)
     overlap = iffy & mainstream
@@ -118,7 +91,6 @@ def add_labels(
 
 
 def coverage_summary(df: pd.DataFrame, *, label_col: str = "credibility_label") -> dict[str, int | float]:
-    """Counts and percentages by label, including the unlabeled bucket."""
     n = len(df)
     counts = df[label_col].value_counts(dropna=False).to_dict()
     return {

@@ -1,5 +1,3 @@
-"""Hand-checked tests for the nested-JSON parser and a small fixture chunk."""
-
 from __future__ import annotations
 
 import datetime as dt
@@ -10,8 +8,6 @@ import pytest
 
 from analysis import loader
 
-
-# ---- _safe_parse: datetime preprocessing + ast.literal_eval -----------
 
 def test_safe_parse_simple_dict():
     s = "{'a': 1, 'b': 'two', 'c': True, 'd': None}"
@@ -26,7 +22,7 @@ def test_safe_parse_list_of_dicts():
 def test_safe_parse_none_and_empty():
     assert loader._safe_parse(None) is None
     assert loader._safe_parse("") is None
-    assert loader._safe_parse(float("nan")) is None  # type: ignore[arg-type]
+    assert loader._safe_parse(float("nan")) is None
 
 
 def test_safe_parse_user_with_datetime_utc():
@@ -49,11 +45,8 @@ def test_safe_parse_user_with_microseconds():
 
 
 def test_safe_parse_malformed_returns_none():
-    # Unterminated string — should NOT raise
     assert loader._safe_parse("{'a': 'unterm") is None
 
-
-# ---- field extractors -------------------------------------------------
 
 def test_extract_user_fields_full_dict():
     user = {
@@ -91,7 +84,7 @@ def test_parse_view_count_edge_cases():
     assert loader._parse_view_count({"count": None}) is None
     assert loader._parse_view_count({"count": "None"}) is None
     assert loader._parse_view_count({"count": "abc"}) is None
-    assert loader._parse_view_count({"state": "EnabledWithCount"}) is None  # missing count
+    assert loader._parse_view_count({"state": "EnabledWithCount"}) is None
 
 
 def test_extract_link_urls_picks_expanded():
@@ -108,19 +101,16 @@ def test_extract_link_urls_picks_expanded():
 def test_extract_link_urls_empty_and_malformed():
     assert loader._extract_link_urls(None) == []
     assert loader._extract_link_urls([]) == []
-    assert loader._extract_link_urls([{"url": "https://t.co/x"}]) == []  # no expanded
+    assert loader._extract_link_urls([{"url": "https://t.co/x"}]) == []
     assert loader._extract_link_urls(["not a dict"]) == []
 
-
-# ---- end-to-end on the real chunk -------------------------------------
 
 CHUNK_PATH = Path("data/raw/usc-x-24/part_1/may_july_chunk_1.csv.gz")
 
 
 @pytest.mark.skipif(not CHUNK_PATH.exists(), reason="USC chunk not present")
 def test_load_chunk_smoke():
-    df = loader.load_chunk(CHUNK_PATH).head(500)  # any subset is fine
-    # Required columns
+    df = loader.load_chunk(CHUNK_PATH).head(500)
     for col in (
         "id", "id_str", "epoch", "created_at", "rawContent",
         "replyCount", "retweetCount", "likeCount", "quoteCount",
@@ -131,16 +121,12 @@ def test_load_chunk_smoke():
     ):
         assert col in df.columns, f"missing column {col}"
 
-    # is_* flags should be mutually informative
     assert df["is_reply"].dtype == bool
     assert df["is_quote"].dtype == bool
     assert df["is_retweet"].dtype == bool
 
-    # link_urls is a list-typed column; lengths should be sensible
     lengths = df["link_urls"].map(len)
     assert lengths.min() >= 0
-    # At least some tweets in the first 500 should have URLs
     assert lengths.max() >= 1, "expected at least one tweet with a URL"
 
-    # user_created_at should parse to a valid datetime for most rows
     assert df["user_created_at"].notna().mean() > 0.9

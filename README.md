@@ -1,74 +1,65 @@
-# Reproducibility Package: The Engagement Fungibility Mechanism
+# Replication Package
 
-This package accompanies the paper *Why Does Misinformation Propagate Faster? An Algorithmic Perspective on X*. It contains the full analysis code, the experiment configurations, and a 30,000-tweet data sample on which the entire workflow can be executed end to end.
+Code, configurations, and a data sample for the paper *Why Does Misinformation Propagate Faster? An Algorithmic Perspective on X*.
 
-## Package layout
+## Directory
 
 ```
-ranker/         Reconstructed ranker: MaskNet architecture, features, training, score aggregation
-simulation/     Cascade simulator: user pool, seed content, calibration, event model, ablation harness
-analysis/       Pipeline entry points (run_*.py) and shared analysis modules
-configs/        Experiment configurations (demo-scale and full-scale)
-tests/          Unit tests for the core modules
+ranker/        Ranker: features, MaskNet architecture, training, and the scoring rules
+simulation/    Cascade simulator: user population, seed tweets, calibration, event model, comparison of scoring rules
+analysis/      Entry points (run_*.py) and shared analysis modules
+configs/       Experiment configurations (demonstration scale and full scale)
+tests/         Unit tests
 data/
-  labels/       Domain-credibility lists and the emotion lexicon
-  processed/    part_sample.parquet, the bundled 30,000-tweet sample
-reports/        Output reports from demonstration runs are written here
+  labels/      Iffy+ list, list of mainstream outlets, NRC emotion lexicon
+  processed/   part_sample.parquet, a sample of 30,000 tweets
+reports/       Analysis plans of Stage 2; the scripts write their reports and figures here
 ```
 
-## Environment
+## Running Environment
 
-Python 3.10 to 3.12. From the package root:
+- Python 3.10 to 3.12.
+- Install the package and its dependencies from the package root with `pip install -e .`, and install `pytest` to run the unit tests.
+- A CPU is sufficient for the demonstration. The full-scale runs are faster on a CUDA GPU.
+- `analysis/run_claim_label_validation.py` calls a large language model through the `anthropic` client (`pip install anthropic`), and it reads `ANTHROPIC_API_KEY` and `LLM_MODEL_ID` from the environment.
 
-```
-pip install -e .
-```
+## Running Instructions
 
-This installs pandas, numpy, pyarrow, scipy, scikit-learn, torch, and the other dependencies. CPU-only torch is sufficient for the demonstration runs. To run the unit tests, additionally `pip install pytest`.
+Run every command from the package root. All entry points set their random seeds (default 1337).
 
-## Data
-
-The bundled sample (`data/processed/part_sample.parquet`) contains 30,000 tweets drawn from part 1 of the USC X 2024 U.S. Election Dataset, stratified to include 2,000 low-credibility and 2,000 high-credibility labeled tweets so that the label-aware stage has material to work with. The full dataset is public at `https://github.com/sinking8/usc-x-24-us-election` (CC BY-NC-SA 4.0). To run at full scale, download the raw chunks, place them under `data/raw/usc-x-24/`, and run the phase 1 parser (`analysis/run_phase1.py`) to build the cached parquet the other stages consume.
-
-Labeling resources in `data/labels/`:
-
-- `iffy_plus.csv`, the Iffy+ list of low-credibility news domains (data under CC BY-SA).
-- `mainstream_domains.txt`, a hand-curated list of high-credibility outlets based on Media Bias/Fact Check factual-reporting categories.
-- `nrc_emotion_lexicon.txt`, the NRC emotion lexicon (free for research use with attribution).
-
-## Demonstration workflow
-
-The pipeline has two stages, kept in separate scripts by design. Stage 1 is label-free validation of the simulator, and Stage 2 is the label-aware hypothesis test. Run both from the package root.
-
-**Step 1, train and validate (Stage 1).** Trains a small ranker on the sample, simulates 100 cascades for 1,000 users under the additive scoring regime, and writes the Stage 1 validation metrics:
+### Demonstration on the Bundled Sample
 
 ```
 python -m analysis.run_phase2 --config configs/experiment_demo_stage1.yaml
-```
-
-Outputs land in `data/processed/demo_stage1/` with a report at `reports/demo_stage1_report.md`. This step also saves the trained ranker that Step 2 loads.
-
-**Step 2, hypothesis test (Stage 2).** Applies the domain-credibility labels, simulates all scoring regimes with label-stratified seeds at reduced scale, and reports the low-minus-high credibility gaps and the cross-regime contrasts that instantiate the paper's propositions:
-
-```
 python -m analysis.run_phase4 --config configs/experiment_demo_stage2.yaml
-```
-
-Outputs land in `data/processed/demo_stage2/` with a report at `reports/demo_stage2_report.md`.
-
-**Step 3, unit tests.** The tests exercise the loader, labeling, scoring regimes, cascade simulator, and metric computations on synthetic inputs:
-
-```
 pytest tests/
 ```
 
-## Full-scale pipeline
+The first command trains a small ranker on the sample, simulates cascades, and writes the Stage 1 validation to `data/processed/demo_stage1/` and `reports/demo_stage1_report.md`. The second command loads that ranker, applies the credibility labels, and writes the Stage 2 hypothesis test to `data/processed/demo_stage2/` and `reports/demo_stage2_report.md`. Both commands finish within a minute.
 
-The `analysis/` directory contains every script used in the paper, in rough execution order: `run_phase1.py` (parse raw chunks), `run_phase2.py` (end-to-end loop), `run_phase3.py` and `run_phase3_sim.py` (calibration and Stage 1 validation), `run_phase4.py` (Stage 2 hypothesis test), `run_phase5.py` and `run_phase5_extra.py` (robustness checks), and the remaining `run_*.py` scripts for the mechanism decomposition, placebo and falsification checks, weight-space search, operating curve, and solution validation. The matching full-scale configurations are the `configs/experiment_phase*.yaml` files. These scripts expect the full corpus and, at full scale, benefit from a CUDA-capable GPU, though none strictly requires one.
+### Full Scale
 
-The claim-level label validation (`analysis/run_claim_label_validation.py`) calls a commercial large-language-model API and reads its credentials from the `ANTHROPIC_API_KEY` environment variable, with the model identifier supplied through `LLM_MODEL_ID`.
+Download the USC X 2024 U.S. Election Dataset from `https://github.com/sinking8/usc-x-24-us-election` and place its chunks under `data/raw/usc-x-24/`. Then run the commands in the order below.
 
-## Notes
+| Step | Command | Result in the paper |
+|---|---|---|
+| 1 | `python -m analysis.run_phase1` | Parsed corpus |
+| 2 | `python -m analysis.run_phase3 --config configs/experiment_phase3_full.yaml` | Trained ranker |
+| 3 | `python -m analysis.run_phase3_sim` | Calibration and Stage 1 validation (Section 6.1) |
+| 4 | `python -m analysis.run_phase4` | Change in the credibility gap (Section 6.2) |
+| 5 | `python -m analysis.run_fixed_exposure_share` | Low-credibility share at fixed exposure (Section 6.2) |
+| 6 | `python -m analysis.run_weight_space_search` and `python -m analysis.run_xai2026_weight_point` | Re-weighting (Section 6.3) |
+| 7 | `python -m analysis.run_ranker_diagnostic` and `python -m analysis.run_mechanism_metrics` | Predicted engagement and gate values (Section 6.4) |
+| 8 | `python -m analysis.run_reactive_gate` and `python -m analysis.run_ratio_level_decomposition` | Alternative explanations (Section 6.4) |
+| 9 | `python -m analysis.run_phase5` | Robustness Checks 1 to 4 |
+| 10 | `python -m analysis.run_phase5_extra` and `python -m analysis.run_rb3b_only` | Robustness Checks 5 to 7 |
+| 11 | `python -m analysis.run_feature_subset_sweep` and `python -m analysis.run_model_class_sweep` | Robustness Check 8 |
+| 12 | `python -m analysis.run_hyperparam_sensitivity` | Robustness Check 9 |
+| 13 | `python -m analysis.run_observational_check` | Exposure against impressions (Section 6.1) |
+| 14 | `python -m analysis.run_operating_curve`, `python -m analysis.run_engagement_cost`, and `python -m analysis.run_unlabeled_collateral` | Benefit and engagement cost (Section 7.1) |
+| 15 | `python -m analysis.run_claim_label_validation` and `python -m analysis.run_solution_validation` | Validation of the gate (Section 7.2) |
+| 16 | `python -m analysis.run_stronger_solution` and `python -m analysis.run_community_notes_probe` | Stronger rules and Community Notes (Online Appendix V) |
+| 17 | `python -m analysis.run_claim_level_solution`, `python -m analysis.run_content_gate_frontier`, and `python -m analysis.run_composed_propagation` | Content gate (Online Appendix V) |
+| 18 | `python -m analysis.make_figures` | Figures |
 
-- All entry points set random seeds explicitly (default 1337), and the demonstration runs are deterministic given the bundled sample.
-- Paths inside the scripts resolve relative to the package root, so run all commands from this directory.
+Each script reads its configuration from `configs/` by default and writes its outputs under `data/processed/` and `reports/`.

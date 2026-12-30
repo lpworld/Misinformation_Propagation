@@ -1,14 +1,3 @@
-"""Phase 4 driver — Stage 2 hypothesis test.
-
-Runs the multi-regime ablation harness on label-stratified seeds, computes
-gap metrics per regime + cross-regime contrasts, and emits a report
-keyed to the pre-registration in ``paper/phase4_preregistration.md``.
-
-Run::
-
-    uv run python -m analysis.run_phase4 --config configs/experiment_phase4.yaml
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -69,13 +58,13 @@ def _timed(label: str, timings: dict[str, float]):
 def _build_scoring_configs(cfg: dict[str, Any]) -> dict[str, ScoringConfig]:
     defaults = make_default_configs()
     alpha = float(cfg["scoring"].get("alpha", 1.0))
-    abl = defaults["ablated"]
-    defaults["ablated"] = ScoringConfig(
-        regime="ablated",
+    abl = defaults["multiplicative"]
+    defaults["multiplicative"] = ScoringConfig(
+        regime="multiplicative",
         weights=abl.weights,
         alpha=alpha,
-        slow_heads=abl.slow_heads,
-        fast_heads=abl.fast_heads,
+        reflective_heads=abl.reflective_heads,
+        reactive_heads=abl.reactive_heads,
     )
     return defaults
 
@@ -85,7 +74,6 @@ def _stratified_label_seeds(
     n_per_label: int,
     seed: int,
 ) -> pd.DataFrame:
-    """Sample ``n_per_label`` cascades from each of low- and high-credibility."""
     rng = np.random.default_rng(seed)
     out_chunks: list[pd.DataFrame] = []
     for label in (LOW, HIGH):
@@ -112,14 +100,13 @@ def run(config_path: Path) -> None:
     out_dir = ROOT / cfg["artifacts"]["out_dir"]
     out_dir.mkdir(parents=True, exist_ok=True)
     report_path = ROOT / cfg["artifacts"]["report_path"]
-    prereg_path = ROOT / cfg["artifacts"]["preregistration_path"]
-    if not prereg_path.exists():
+    plan_path = ROOT / cfg["artifacts"]["analysis_plan_path"]
+    if not plan_path.exists():
         raise FileNotFoundError(
-            f"pre-registration not found at {prereg_path}; refusing to run "
-            "Phase 4 without a locked analysis spec"
+            f"analysis plan not found at {plan_path}; refusing to run "
+            "Phase 4 without an analysis plan"
         )
 
-    # --- 1. data + labels ----------------------------------------------
     parquet = ROOT / cfg["data"]["part_parquet"]
     with _timed(f"load parquet ({parquet.name})", timings):
         df = pd.read_parquet(parquet)
@@ -138,7 +125,6 @@ def run(config_path: Path) -> None:
             cov["mixed"], cov["unlabeled"], 100 * cov["labeled_fraction"],
         )
 
-    # --- 2. ranker -----------------------------------------------------
     ranker_dir = ROOT / cfg["ranker"]["load_dir"]
     with _timed(f"load ranker ({ranker_dir.name})", timings):
         model, scaler, meta = load_ranker(ranker_dir)
@@ -148,7 +134,6 @@ def run(config_path: Path) -> None:
             meta["metrics"].get("n_params", -1),
         )
 
-    # --- 3. user pool + label-stratified seeds -------------------------
     n_users = int(cfg["simulation"]["n_users"])
     n_per_label = int(cfg["simulation"]["n_per_label"])
     with _timed(f"sample {n_users} users", timings):
@@ -160,13 +145,11 @@ def run(config_path: Path) -> None:
             seeds["credibility_label"].value_counts().to_dict(),
         )
 
-    # --- 4. diurnal + calibration --------------------------------------
     with _timed("fit diurnal weights", timings):
         diurnal = fit_diurnal_weights(df)
 
     scoring_configs = _build_scoring_configs(cfg)
     with _timed("calibrate (additive regime)", timings):
-        # Calibration uses the same seed set the simulator will run on.
         seed_probs = _seed_probs_internal(seeds, model, scaler)
         calib = calibrate_baseline_exposures(
             observed_df=df,
@@ -189,7 +172,6 @@ def run(config_path: Path) -> None:
         seed=seed,
     )
 
-    # --- 5. multi-regime × multi-replicate ablation --------------------
     n_replicates = int(cfg["simulation"]["n_replicates"])
     with _timed(
         f"ablation: {len(scoring_configs)} regimes × {n_replicates} replicates",
@@ -206,8 +188,6 @@ def run(config_path: Path) -> None:
             diurnal_weights=diurnal,
         )
 
-    # Attach credibility labels onto per_cascade by cascade_id (cascade_id
-    # is the seed-row index; identical across regimes/replicates).
     label_lookup = seeds["credibility_label"].rename("credibility_label")
     pc = ablation.per_cascade.copy()
     pc["credibility_label"] = label_lookup.iloc[pc["cascade_id"].to_numpy()].to_numpy()
@@ -215,7 +195,6 @@ def run(config_path: Path) -> None:
     pc.to_parquet(out_dir / "ablation_per_cascade.parquet", index=False)
     ablation.per_bin.to_parquet(out_dir / "ablation_per_bin.parquet", index=False)
 
-    # --- 6. Stage 2 metrics + cross-regime contrasts -------------------
     regimes = tuple(scoring_configs.keys())
     n_bootstrap = int(cfg["simulation"].get("bootstrap_iterations", 1000))
     with _timed(
@@ -230,7 +209,6 @@ def run(config_path: Path) -> None:
             bootstrap_seed=seed,
         )
 
-    # --- 7. report -----------------------------------------------------
     write_report(
         config_path=config_path,
         cfg=cfg,
@@ -245,7 +223,7 @@ def run(config_path: Path) -> None:
 
     metrics_blob = {
         "config_path": _rel_to_root(config_path),
-        "preregistration_path": _rel_to_root(prereg_path),
+        "analysis_plan_path": _rel_to_root(plan_path),
         "config": cfg,
         "calibration": asdict(calib),
         "label_coverage": cov,
@@ -294,7 +272,7 @@ def write_report(
     lines: list[str] = []
     lines.append("# Phase 4 Report — Stage 2 Hypothesis Test\n")
     lines.append(f"Config: `{_rel_to_root(config_path)}`")
-    lines.append(f"Pre-registration: `{cfg['artifacts']['preregistration_path']}`")
+    lines.append(f"Analysis plan: `{cfg['artifacts']['analysis_plan_path']}`")
     lines.append(f"Run: {pd.Timestamp.utcnow().isoformat()}")
     lines.append(
         f"Seed: {cfg['random_seed']} | "
@@ -324,7 +302,6 @@ def write_report(
             lines.append(f"  {k:24s} {v:,}")
     lines.append("```\n")
 
-    # Per-regime gaps
     lines.append("## 3. Gap (low − high) per regime, per metric\n")
     lines.append(
         "Replicate-mean of (mean_low − mean_high), with 2.5%/97.5% percentile CI "
@@ -343,20 +320,19 @@ def write_report(
             )
         lines.append("")
 
-    # Cross-regime contrasts (replicate-level + bootstrap-level)
     lines.append("## 4. Cross-regime contrasts (regime − additive)\n")
     lines.append(
-        "Two uncertainty layers per pre-reg + 2026-04-26 amendment:\n\n"
-        "- **Replicate CI** (pre-registered): variance across simulator RNG "
+        "Two uncertainty layers per the analysis plan and its amendment:\n\n"
+        "- **Replicate CI** (analysis plan): variance across simulator RNG "
         "seeds, fixed cascade pool. Captures Monte-Carlo error from event "
-        "sampling. For deterministic metrics (audience_reach), this CI is "
+        "sampling. For deterministic metrics (exposure), this CI is "
         "degenerate (point mass).\n"
         "- **Bootstrap CI** (amendment): replicate-mean per cascade, then "
         "paired bootstrap over cascade_ids. Captures seed-sampling "
         "uncertainty. The right CI for deterministic metrics; complementary "
         "for stochastic ones.\n\n"
         "Sign convention: **negative contrast on cascade_size = architectural-"
-        "claim signature** (regime closes the propagation gap; pre-reg §6).\n"
+        "claim signature** (regime closes the propagation gap).\n"
     )
     for metric in stage2["contrasts"]:
         lines.append(f"### {metric}\n")
@@ -379,16 +355,15 @@ def write_report(
             )
         lines.append("")
 
-    # Decision
     lines.append("## 5. Decision rule outcome (primary: cascade_size; bootstrap CI)\n")
     lines.append(
-        "Per pre-reg §6 applied to the **bootstrap CI** (the amendment-"
+        "The decision rule of the analysis plan is applied to the **bootstrap CI** (the amendment-"
         "compliant uncertainty estimate). The replicate CI is reported "
         "alongside as Monte-Carlo error.\n"
     )
     primary_bs = stage2["bootstrap_contrasts"]["cascade_size"]
-    abl = primary_bs.get("ablated")
-    ret = primary_bs.get("additive_retuned")
+    abl = primary_bs.get("multiplicative")
+    ret = primary_bs.get("additive_reweighted")
     if abl is None or ret is None:
         lines.append("(cannot apply decision rule — missing contrast)\n")
     else:
@@ -396,29 +371,27 @@ def write_report(
         abl_strict_pos = abl.diff_ci_lo > 0
         ret_strict_neg = ret.diff_ci_hi < 0
         if abl_strict_neg and not ret_strict_neg:
-            outcome = ("**A — architectural claim supported.** ablated closes the gap "
-                       "(bootstrap CI strictly < 0); additive_retuned does not.")
+            outcome = ("**A — architectural claim supported.** multiplicative closes the gap "
+                       "(bootstrap CI strictly < 0); additive_reweighted does not.")
         elif not abl_strict_neg and not abl_strict_pos:
-            outcome = ("**B — null on the architectural claim.** ablated bootstrap CI "
+            outcome = ("**B — null on the architectural claim.** multiplicative bootstrap CI "
                        "overlaps 0; the architectural mechanism does not differentially "
                        "affect propagation in this setup.")
         elif abl_strict_neg and ret_strict_neg:
             outcome = ("**C — both regimes close the gap.** Diagnose: parameter "
-                       "retuning is too aggressive, or the slow/fast partition isn't "
+                       "retuning is too aggressive, or the reflective/reactive partition isn't "
                        "capturing the right distinction.")
         elif abl_strict_pos:
             outcome = ("**D — ablation amplifies the gap.** Opposite of predicted; "
-                       "revisit slow/fast partition or gate functional form.")
+                       "revisit reflective/reactive partition or gate functional form.")
         else:
             outcome = "Unclassified outcome — manual review."
         lines.append(outcome + "\n")
 
-    # Co-primary: audience_reach — clean test of architectural mechanism at
-    # algorithm-output layer (no event-sampling noise).
-    lines.append("## 5b. Co-primary: audience_reach (algorithm-output layer)\n")
-    ar = stage2["bootstrap_contrasts"]["audience_reach"]
+    lines.append("## 5b. Co-primary: exposure (algorithm-output layer)\n")
+    ar = stage2["bootstrap_contrasts"]["exposure"]
     lines.append(
-        "Audience-reach is the algorithm-output proxy and is deterministic "
+        "Exposure is the algorithm-output proxy and is deterministic "
         "given the score, so its bootstrap CI captures the only meaningful "
         "uncertainty (seed sampling). It's the cleanest test of the "
         "architectural mechanism *as it acts on the ranker's behavior*, "

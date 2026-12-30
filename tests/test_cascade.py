@@ -1,10 +1,3 @@
-"""Tests for the cascade simulator.
-
-We focus on output-shape correctness and reproducibility (seed → same
-outputs). Statistical properties of the generated cascades are validated by
-analysis.validation against observed data; we don't repeat that here.
-"""
-
 from __future__ import annotations
 
 import numpy as np
@@ -59,14 +52,6 @@ def _toy_users(n: int = 20) -> pd.DataFrame:
 
 
 def _fitted_ranker_and_scaler() -> tuple[HeavyRankerStub, FeatureScaler]:
-    """Build an untrained ranker with a sanely-fit scaler.
-
-    The scaler must be fit on representative-magnitude data; if we fit it on
-    zeros, the floored std (1e-6) blows up downstream features and the MLP
-    saturates to constants, which collapses head probabilities and makes the
-    different regimes produce indistinguishable outputs (defeating the point
-    of the test).
-    """
     torch.manual_seed(0)
     cfg = RankerConfig(n_features=len(FEATURE_NAMES))
     ranker = HeavyRankerStub(cfg)
@@ -90,7 +75,7 @@ def test_simulator_output_shape() -> None:
     out = simulate_cascades(seeds, users, ranker, scaler, sc, sim_cfg)
     assert len(out.per_bin) == 5 * 12
     assert set(out.per_bin.columns) == {
-        "cascade_id", "t_hour", "n_reply", "n_retweet", "n_like", "n_deep"
+        "cascade_id", "t_hour", "n_reply", "n_retweet", "n_like", "n_quote"
     }
     assert len(out.per_cascade) == 5
     for k in HEAD_NAMES:
@@ -111,20 +96,16 @@ def test_simulator_is_reproducible() -> None:
 
 
 def test_regimes_produce_different_scores() -> None:
-    """Additive vs ablated should produce different per-cascade scores on the
-    same seeds. (Equality would mean the ablation is a no-op.)"""
     seeds = _toy_seeds(8)
     users = _toy_users(10)
     ranker, scaler = _fitted_ranker_and_scaler()
     sim_cfg = SimConfig(n_time_bins=4, seed=1)
     add = simulate_cascades(seeds, users, ranker, scaler, make_default_configs()["additive"], sim_cfg)
-    abl = simulate_cascades(seeds, users, ranker, scaler, make_default_configs()["ablated"], sim_cfg)
-    # Scores must differ on at least some seeds.
+    abl = simulate_cascades(seeds, users, ranker, scaler, make_default_configs()["multiplicative"], sim_cfg)
     assert not np.allclose(add.per_cascade["score"].to_numpy(), abl.per_cascade["score"].to_numpy())
 
 
 def test_activity_gate_zeros_all_counts_when_pi_zero() -> None:
-    """activity_pi=0 ⇒ all cascades inactive ⇒ all counts zero."""
     seeds = _toy_seeds(6)
     users = _toy_users(10)
     ranker, scaler = _fitted_ranker_and_scaler()
@@ -138,8 +119,6 @@ def test_activity_gate_zeros_all_counts_when_pi_zero() -> None:
 
 
 def test_activity_gate_passthrough_when_pi_one() -> None:
-    """activity_pi=1.0 must produce identical counts to activity_pi=None
-    (every cascade is active either way)."""
     seeds = _toy_seeds(6)
     users = _toy_users(10)
     ranker, scaler = _fitted_ranker_and_scaler()
@@ -148,23 +127,16 @@ def test_activity_gate_passthrough_when_pi_one() -> None:
     gated = SimConfig(n_time_bins=6, seed=11, activity_pi=1.0)
     a = simulate_cascades(seeds, users, ranker, scaler, sc, base)
     b = simulate_cascades(seeds, users, ranker, scaler, sc, gated)
-    # The activity gate consumes one rng draw per cascade before the Poisson
-    # samples, so per-bin counts will *not* be byte-identical even at pi=1.
-    # What we can check: total counts are statistically consistent and the
-    # gate column is uniformly 1.
     assert (b.per_cascade["is_active"] == 1).all()
     for k in HEAD_NAMES:
-        assert b.per_cascade[f"n_{k}"].sum() > 0  # not zeroed out
+        assert b.per_cascade[f"n_{k}"].sum() > 0
 
 
 def test_nb_produces_heavier_tail_than_poisson() -> None:
-    """NB with small dispersion_r should produce heavier per-cascade tails
-    than Poisson on the same expected mean. This is the whole point of
-    introducing NB — Poisson tails were too thin to match observed counts."""
     rng = np.random.default_rng(0)
     seeds = pd.concat(
         [_toy_seeds(50)] * 10, ignore_index=True
-    )  # 500 cascades for tail stability
+    )
     users = _toy_users(20)
     ranker, scaler = _fitted_ranker_and_scaler()
     sc = make_default_configs()["additive"]
@@ -176,14 +148,11 @@ def test_nb_produces_heavier_tail_than_poisson() -> None:
     n = simulate_cascades(seeds, users, ranker, scaler, sc, nb_cfg)
     p_p99 = np.percentile(p.per_cascade["n_reply"].to_numpy(), 99)
     n_p99 = np.percentile(n.per_cascade["n_reply"].to_numpy(), 99)
-    # NB with r=0.1 should produce a meaningfully heavier 99th percentile.
     assert n_p99 > p_p99, f"NB p99 ({n_p99}) should exceed Poisson p99 ({p_p99})"
-    _ = rng  # keep ruff happy
+    _ = rng
 
 
 def test_nb_large_r_approximates_poisson_total() -> None:
-    """As r → ∞, NB collapses to Poisson. Per-cascade total mean should be
-    within sampling noise of the Poisson path at large r."""
     seeds = _toy_seeds(100)
     users = _toy_users(20)
     ranker, scaler = _fitted_ranker_and_scaler()
@@ -194,7 +163,6 @@ def test_nb_large_r_approximates_poisson_total() -> None:
     n = simulate_cascades(seeds, users, ranker, scaler, sc, nb_cfg)
     p_mean = float(p.per_cascade["n_reply"].mean())
     n_mean = float(n.per_cascade["n_reply"].mean())
-    # Means should agree within ~25% (still some Monte-Carlo noise at n=100).
     if p_mean > 0:
         assert abs(n_mean - p_mean) / p_mean < 0.25, (n_mean, p_mean)
 

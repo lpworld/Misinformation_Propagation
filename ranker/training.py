@@ -1,14 +1,3 @@
-"""Generic ranker training. Supports both the stub MLP and parallel MaskNet.
-
-Phase 2 trained the stub via this same loop with default hyperparameters;
-Phase 3 swaps the model in via :class:`TrainConfig.model_kind` and trains on
-the full corpus with CUDA. Save/load tags the architecture so the right
-constructor is called on reload.
-
-Loss: per-head BCE-with-logits, averaged across heads. Calibration is judged
-on per-head AUC against a held-out slice.
-"""
-
 from __future__ import annotations
 
 import json
@@ -41,7 +30,6 @@ ModelKind = Literal["stub", "masknet"]
 
 @dataclass(frozen=True)
 class TrainConfig:
-    """Hyperparameters for the training loop."""
 
     batch_size: int = 4096
     lr: float = 1e-3
@@ -49,17 +37,10 @@ class TrainConfig:
     val_frac: float = 0.1
     seed: int = 1337
     device: str = "cpu"
-    # Sample N rows for training; useful when the corpus is way bigger than
-    # we need. None → use everything.
     max_train_rows: int | None = 200_000
     model_kind: ModelKind = "stub"
-    # Architecture-specific hyperparameter overrides. Keys are the model's
-    # config dataclass fields (excluding ``n_features``, which is set from
-    # the feature extractor).
     model_kwargs: dict[str, Any] = field(default_factory=dict)
 
-
-# ---- model factory ------------------------------------------------------
 
 def _build_model(kind: ModelKind, n_features: int, kwargs: dict[str, Any]) -> nn.Module:
     if kind == "stub":
@@ -78,8 +59,6 @@ def _model_config(model: nn.Module) -> dict[str, Any]:
         return {"kind": "masknet", "config": asdict(model.config)}
     raise ValueError(f"unknown model type: {type(model).__name__}")
 
-
-# ---- training plumbing --------------------------------------------------
 
 def _seed_all(seed: int) -> None:
     np.random.seed(seed)
@@ -100,7 +79,6 @@ def _iter_minibatches(
     batch_size: int,
     rng: np.random.Generator,
 ) -> "list[np.ndarray]":
-    """Yield minibatch index arrays; one shuffle per epoch."""
     perm = np.arange(n)
     rng.shuffle(perm)
     return [perm[start : start + batch_size] for start in range(0, n, batch_size)]
@@ -108,7 +86,6 @@ def _iter_minibatches(
 
 @dataclass
 class TrainResult:
-    """Artifacts from a training run."""
 
     model: nn.Module
     scaler: FeatureScaler
@@ -123,7 +100,6 @@ def train_ranker(
     *,
     train_config: TrainConfig | None = None,
 ) -> TrainResult:
-    """Generic end-to-end training. Returns the trained model + scaler + metrics."""
     train_config = train_config or TrainConfig()
     _seed_all(train_config.seed)
 
@@ -206,9 +182,9 @@ def train_ranker(
         rec = {"epoch": epoch, "train_loss": train_loss, "elapsed_s": dt, **aucs}
         history.append(rec)
         logger.info(
-            "epoch %d: loss=%.4f  AUC reply=%.3f retweet=%.3f like=%.3f deep=%.3f  (%.1fs)",
+            "epoch %d: loss=%.4f  AUC reply=%.3f retweet=%.3f like=%.3f quote=%.3f  (%.1fs)",
             epoch, train_loss,
-            rec["auc_reply"], rec["auc_retweet"], rec["auc_like"], rec["auc_deep"], dt,
+            rec["auc_reply"], rec["auc_retweet"], rec["auc_like"], rec["auc_quote"], dt,
         )
 
     final = history[-1]
@@ -231,17 +207,13 @@ def train_ranker(
     )
 
 
-# ---- backward-compat shim -----------------------------------------------
-
 def train_stub_ranker(
     df: pd.DataFrame,
     *,
     train_config: TrainConfig | None = None,
     ranker_config: RankerConfig | None = None,
 ) -> TrainResult:
-    """Phase-2 entry point. Forwards to :func:`train_ranker` with model_kind="stub"."""
     if ranker_config is not None:
-        # Strip n_features — the trainer derives it from the feature matrix.
         kw = {k: v for k, v in asdict(ranker_config).items() if k != "n_features"}
     else:
         kw = {}
@@ -255,10 +227,7 @@ def train_stub_ranker(
     return train_ranker(df, train_config=cfg)
 
 
-# ---- save / load --------------------------------------------------------
-
 def save_ranker(result: TrainResult, path: str | Path) -> None:
-    """Persist model weights + scaler + metadata to a directory."""
     path = Path(path)
     path.mkdir(parents=True, exist_ok=True)
     torch.save(result.model.state_dict(), path / "ranker.pt")
@@ -279,11 +248,6 @@ def save_ranker(result: TrainResult, path: str | Path) -> None:
 
 
 def load_ranker(path: str | Path) -> tuple[nn.Module, FeatureScaler, dict]:
-    """Reload a saved ranker. Returns ``(model, scaler, meta)``.
-
-    Handles both the legacy Phase-2 schema (top-level ``ranker_config`` key)
-    and the Phase-3 schema (``architecture: {kind, config}``).
-    """
     path = Path(path)
     meta = json.loads((path / "meta.json").read_text(encoding="utf-8"))
 
@@ -292,7 +256,6 @@ def load_ranker(path: str | Path) -> tuple[nn.Module, FeatureScaler, dict]:
         kind = arch["kind"]
         cfg_d = arch["config"]
     elif "ranker_config" in meta:
-        # Phase-2 legacy
         kind = "stub"
         cfg_d = meta["ranker_config"]
     else:

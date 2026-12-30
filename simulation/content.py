@@ -1,12 +1,3 @@
-"""Sample seed content (cascade roots) from the observed USC tweet distribution.
-
-For Phase 2 MVP we sample from any tweet — including replies and quotes —
-because the simulator treats each seed as the *root* of a fresh cascade
-regardless of its real-world position. Filtering to ``is_original`` is
-available as a switch but not the default; original-only seeds underrepresent
-the kind of content the production ranker actually fans out at scale.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -16,7 +7,6 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 
-# Tweet-side columns we carry through to the simulator + ranker feature extractor.
 SEED_COLS: tuple[str, ...] = (
     "id_str",
     "rawContent",
@@ -46,13 +36,6 @@ def sample_seeds(
     seed: int = 1337,
     originals_only: bool = False,
 ) -> pd.DataFrame:
-    """Random sample of ``n`` tweets to use as cascade seeds.
-
-    ``originals_only`` filters to ``is_original`` tweets (excludes replies
-    and quote-tweets). Default ``False`` because the production ranker fans
-    out replies and quotes too, and our simulator treats each seed as a
-    fresh root regardless.
-    """
     if n <= 0:
         raise ValueError("n must be positive")
 

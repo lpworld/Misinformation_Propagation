@@ -1,22 +1,3 @@
-"""RB6 — claim-level labeling validation (revision item 6).
-
-Validates the URL-domain credibility labeling used in § 4.3 by sampling
-labeled tweets, classifying them with a large-language-model rater as
-claim-level misinformation / not / unclear, and reporting agreement
-with the URL-domain label.
-
-This is a *validation* of the source-based labeling, not a
-re-labeling — sampling 200 + 200 tweets is enough to estimate
-agreement to ±5% precision. Disagreement examples are saved for
-inspection. The rater model is selected via the ``LLM_MODEL_ID``
-environment variable, and API credentials come from
-``ANTHROPIC_API_KEY``.
-
-Run::
-
-    python -m analysis.run_claim_label_validation
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -57,10 +38,9 @@ SYSTEM_PROMPT = (
 
 
 def _classify_one(client: Anthropic, text: str) -> str:
-    """One classification call. Returns YES/NO/UNCLEAR/ERROR."""
     if not text or not isinstance(text, str):
         return "UNCLEAR"
-    text = text[:1000]  # truncate very long tweets to keep input bounded
+    text = text[:1000]
     try:
         resp = client.messages.create(
             model=MODEL_ID,
@@ -87,7 +67,6 @@ def _classify_one(client: Anthropic, text: str) -> str:
 def _classify_batch(
     client: Anthropic, texts: list[str], *, max_workers: int = 8,
 ) -> list[str]:
-    """Parallel classify a batch of texts. Returns list aligned with input."""
     n = len(texts)
     out = ["ERROR"] * n
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -105,8 +84,6 @@ def _classify_batch(
 def _stratified_sample_for_validation(
     df: pd.DataFrame, *, n_per_class: int, seed: int,
 ) -> pd.DataFrame:
-    """Take n_per_class tweets per credibility class, prioritizing those
-    with non-empty rawContent of reasonable length."""
     rng = np.random.default_rng(seed)
     parts: list[pd.DataFrame] = []
     for label in (LOW, HIGH):
@@ -125,7 +102,6 @@ def _stratified_sample_for_validation(
 
 
 def _cohen_kappa(rater1: np.ndarray, rater2: np.ndarray) -> float:
-    """Cohen's kappa between two raters with same labelset."""
     cats = sorted(set(rater1) | set(rater2))
     n = len(rater1)
     if n == 0:
@@ -150,7 +126,7 @@ def run(*, n_per_class: int = 200, seed: int = 1337, max_workers: int = 8) -> No
 
     out_dir = ROOT / "data" / "processed" / "phase5_extra" / "claim_validation"
     out_dir.mkdir(parents=True, exist_ok=True)
-    report_path = ROOT / "paper" / "phase5_extra_claim_validation_report.md"
+    report_path = ROOT / "reports" / "phase5_extra_claim_validation_report.md"
 
     parquet = ROOT / "data" / "processed" / "part_1.parquet"
     logger.info("loading %s", parquet)
@@ -177,18 +153,14 @@ def run(*, n_per_class: int = 200, seed: int = 1337, max_workers: int = 8) -> No
 
     sample["llm_label"] = classifications
 
-    # Map: rater YES = claim-level misinformation; URL low_credibility = source-level low-cred.
-    # Compute agreement on the YES vs NO axis (treat UNCLEAR as ambiguous).
     sample["url_yes"] = (sample["credibility_label"] == LOW).astype(int)
     sample["llm_yes"] = (sample["llm_label"] == "YES").astype(int)
     sample["llm_no"] = (sample["llm_label"] == "NO").astype(int)
     sample["llm_unclear"] = (sample["llm_label"] == "UNCLEAR").astype(int)
     sample["llm_error"] = (sample["llm_label"] == "ERROR").astype(int)
 
-    # Drop ERROR rows for kappa computation; keep them for transparency.
     valid = sample[sample["llm_label"] != "ERROR"].copy()
 
-    # Per-class breakdown
     class_breakdown: dict[str, dict[str, int]] = {}
     for cred_label, sub in valid.groupby("credibility_label"):
         class_breakdown[str(cred_label)] = {
@@ -198,7 +170,6 @@ def run(*, n_per_class: int = 200, seed: int = 1337, max_workers: int = 8) -> No
             "llm_UNCLEAR": int((sub["llm_label"] == "UNCLEAR").sum()),
         }
 
-    # Agreement on YES vs NO axis (drop UNCLEAR for kappa)
     yn = valid[valid["llm_label"].isin(["YES", "NO"])].copy()
     if len(yn) > 0:
         agreement = float((yn["url_yes"] == yn["llm_yes"]).mean())
@@ -207,8 +178,6 @@ def run(*, n_per_class: int = 200, seed: int = 1337, max_workers: int = 8) -> No
         agreement = float("nan")
         kappa = float("nan")
 
-    # Disagreements: where URL-low says misinformation but the LLM rater says NO,
-    # or URL-high says credible but the LLM rater says YES.
     disagree_low_url_no_claim = valid[
         (valid["credibility_label"] == LOW) & (valid["llm_label"] == "NO")
     ].head(10)
@@ -241,14 +210,14 @@ def write_report(
     dis_low: pd.DataFrame, dis_high: pd.DataFrame, path: Path,
 ) -> None:
     lines: list[str] = []
-    lines.append("# RB6 — Claim-level labeling validation\n")
+    lines.append("# Claim-level labeling validation\n")
     lines.append(f"Run: {pd.Timestamp.utcnow().isoformat()}\n")
     lines.append(
         f"**Method.** Stratified sample of {summary['n_per_class']} tweets per "
         "URL-credibility class (low / high), classified by "
         f"`{summary['model']}` as YES (claim-level misinformation), NO "
         "(claims defensible / no factual claim), or UNCLEAR. We compare the "
-        "LLM-rater classification to the URL-domain label used in § 4.3 to "
+        "LLM-rater classification to the URL-domain label used to "
         "validate the source-based labeling assumption.\n"
     )
     lines.append("## Class breakdown\n")

@@ -1,32 +1,3 @@
-"""Ranker-prediction diagnostic on Phase 4 cascade seeds (revision item C.1).
-
-Resolves the §6.4 contradiction by exposing what the *trained ranker
-predicts* for low-credibility vs high-credibility seeds, separately from
-what the *observed engagement counts* show. The architectural mechanism
-operates on the former; §6.4 currently conflates them.
-
-Reproduces the Phase 4 seed sample (seed=1337, n_per_label=2500 per
-``configs/experiment_phase4.yaml``), runs the trained Phase-3 MaskNet
-forward, and reports:
-
-* Per-head predicted probabilities by credibility label
-  (mean / median / p10 / p90 / p99).
-* Predicted reactive-to-reflective ratio (corrected slow/fast partition:
-  slow = reply + deep, fast = retweet + like). Reported in BOTH
-  directions to disambiguate the §6.4 column-header bug
-  (validation.py's ``observed_reactive_to_reflective`` actually returns
-  ``reply / (retweet + quote + 1)`` — that's reflective/reactive).
-* Aggregated scores under the three Phase-4 regimes (additive, ablated,
-  additive_retuned), so we can see whether the score ordering matches
-  the predicted-ratio story.
-* Observed per-tweet engagement on the same 5,000 seeds, with the ratio
-  computed in both directions and partitions for clarity.
-
-Run::
-
-    uv run python -m analysis.run_ranker_diagnostic
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -54,11 +25,9 @@ from simulation.cascade import _seed_probs
 logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[1]
 
-# Dual-process partition (corrected, design log 2026-04-26).
-SLOW_HEADS = ("reply", "deep")
-FAST_HEADS = ("retweet", "like")
+REFLECTIVE_HEADS = ("reply", "quote")
+REACTIVE_HEADS = ("retweet", "like")
 
-# Quantile probes used in the per-class summaries.
 QUANTILES = (0.10, 0.50, 0.90, 0.99)
 
 
@@ -67,7 +36,6 @@ def _load_yaml(path: Path) -> dict[str, Any]:
 
 
 def _safe_ratio(num: np.ndarray, den: np.ndarray, eps: float = 1.0) -> np.ndarray:
-    """``num / (den + eps)`` — additive smoothing, never divides by zero."""
     return num.astype(np.float64) / (den.astype(np.float64) + eps)
 
 
@@ -84,7 +52,6 @@ def _summarize_array(x: np.ndarray) -> dict[str, float]:
 
 
 def _per_label_stats(values: np.ndarray, labels: np.ndarray) -> dict[str, dict[str, float]]:
-    """Stratify ``values`` by ``labels`` (LOW/HIGH) and summarize each subset."""
     out: dict[str, dict[str, float]] = {}
     for label in (LOW, HIGH):
         mask = labels == label
@@ -95,46 +62,26 @@ def _per_label_stats(values: np.ndarray, labels: np.ndarray) -> dict[str, dict[s
     return out
 
 
-# ---- diagnostic core -----------------------------------------------------
-
-
 def compute_predicted(probs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
-    """Per-seed scalar quantities derived from the per-head predictions."""
     p_reply = probs["reply"]
     p_retweet = probs["retweet"]
     p_like = probs["like"]
-    p_deep = probs["deep"]
-    s_slow = p_reply + p_deep
-    s_fast = p_retweet + p_like
+    p_quote = probs["quote"]
+    s_reflective = p_reply + p_quote
+    s_reactive = p_retweet + p_like
     return {
         "p_reply": p_reply,
         "p_retweet": p_retweet,
         "p_like": p_like,
-        "p_deep": p_deep,
-        "s_slow_unweighted": s_slow,
-        "s_fast_unweighted": s_fast,
-        # Both directions, additively smoothed so zeros don't blow up.
-        # The *mechanism* operates on reactive/reflective: high values are
-        # what the ablated regime suppresses.
-        "predicted_reactive_over_reflective": _safe_ratio(s_fast, s_slow, eps=1e-3),
-        "predicted_reflective_over_reactive": _safe_ratio(s_slow, s_fast, eps=1e-3),
+        "p_quote": p_quote,
+        "s_reflective_unweighted": s_reflective,
+        "s_reactive_unweighted": s_reactive,
+        "predicted_reactive_over_reflective": _safe_ratio(s_reactive, s_reflective, eps=1e-3),
+        "predicted_reflective_over_reactive": _safe_ratio(s_reflective, s_reactive, eps=1e-3),
     }
 
 
 def compute_observed(seeds: pd.DataFrame) -> dict[str, np.ndarray]:
-    """Observed per-tweet engagement on the seed tweets themselves.
-
-    Returns ratios in both directions and under both partitions:
-
-    * **legacy_reflective_over_reactive**: ``replyCount / (retweetCount
-      + quoteCount + 1)`` — the formula validation.py calls
-      ``observed_reactive_to_reflective``. Reproduces the §6.4 numbers
-      0.144 / 0.237 (mislabeled in the draft).
-    * **corrected_reactive_over_reflective**: ``(retweetCount + likeCount)
-      / (replyCount + quoteCount + 1)`` — the dual-process direction
-      under the corrected slow/fast partition (quote → slow).
-    * **corrected_reflective_over_reactive**: inverse of above.
-    """
     rep = seeds["replyCount"].astype(np.float64).to_numpy()
     rt = seeds["retweetCount"].astype(np.float64).to_numpy()
     lk = seeds["likeCount"].astype(np.float64).to_numpy()
@@ -154,11 +101,7 @@ def compute_scores(
     probs: dict[str, np.ndarray],
     scoring_configs: dict[str, ScoringConfig],
 ) -> dict[str, np.ndarray]:
-    """Aggregated scores under each scoring regime."""
     return {regime: aggregate_score(probs, cfg) for regime, cfg in scoring_configs.items()}
-
-
-# ---- summary tabulation --------------------------------------------------
 
 
 def build_summary(
@@ -169,15 +112,12 @@ def build_summary(
     scores: dict[str, np.ndarray],
     labels: np.ndarray,
 ) -> dict[str, Any]:
-    """Build the JSON-serializable summary that downstream artefacts read."""
     sections: dict[str, Any] = {}
 
-    # Per-head predicted probabilities, stratified by label.
     sections["predicted_probabilities"] = {
-        head: _per_label_stats(probs[head], labels) for head in ("reply", "retweet", "like", "deep")
+        head: _per_label_stats(probs[head], labels) for head in ("reply", "retweet", "like", "quote")
     }
 
-    # Predicted ratios.
     sections["predicted_ratios"] = {
         "reactive_over_reflective": _per_label_stats(
             derived["predicted_reactive_over_reflective"], labels
@@ -187,18 +127,15 @@ def build_summary(
         ),
     }
 
-    # Predicted slow / fast aggregates (unweighted, for interpretability).
     sections["predicted_aggregates_unweighted"] = {
-        "s_slow": _per_label_stats(derived["s_slow_unweighted"], labels),
-        "s_fast": _per_label_stats(derived["s_fast_unweighted"], labels),
+        "s_reflective": _per_label_stats(derived["s_reflective_unweighted"], labels),
+        "s_reactive": _per_label_stats(derived["s_reactive_unweighted"], labels),
     }
 
-    # Aggregated scores under each regime.
     sections["regime_scores"] = {
         regime: _per_label_stats(arr, labels) for regime, arr in scores.items()
     }
 
-    # Observed counts and ratios on the same seeds (for the §6.4 cross-check).
     sections["observed_counts"] = {
         col.replace("obs_", ""): _per_label_stats(observed[col], labels)
         for col in ("obs_replyCount", "obs_retweetCount", "obs_likeCount", "obs_quoteCount")
@@ -215,7 +152,6 @@ def build_summary(
         ),
     }
 
-    # Verdict on the §C.1 three-way branch.
     pred_rr = sections["predicted_ratios"]["reactive_over_reflective"]
     low_mean = pred_rr.get(LOW, {}).get("mean", float("nan"))
     high_mean = pred_rr.get(HIGH, {}).get("mean", float("nan"))
@@ -246,23 +182,19 @@ def per_seed_frame(
     observed: dict[str, np.ndarray],
     scores: dict[str, np.ndarray],
 ) -> pd.DataFrame:
-    """One row per seed with everything needed for follow-up cuts."""
     out = pd.DataFrame({"credibility_label": seeds["credibility_label"].to_numpy()})
     out["id_str"] = seeds["id_str"].astype(str).to_numpy()
     out["user_followersCount"] = seeds["user_followersCount"].astype(np.float64).to_numpy()
-    for head in ("reply", "retweet", "like", "deep"):
+    for head in ("reply", "retweet", "like", "quote"):
         out[f"p_{head}"] = probs[head]
     for col, arr in derived.items():
-        if col not in {"p_reply", "p_retweet", "p_like", "p_deep"}:
+        if col not in {"p_reply", "p_retweet", "p_like", "p_quote"}:
             out[col] = arr
     for col, arr in observed.items():
         out[col] = arr
     for regime, arr in scores.items():
         out[f"score_{regime}"] = arr
     return out
-
-
-# ---- markdown report -----------------------------------------------------
 
 
 def _fmt(v: float, digits: int = 4) -> str:
@@ -292,7 +224,7 @@ def write_markdown(summary: dict[str, Any], n_low: int, n_high: int, path: Path)
     lines.append("# Phase 4 ranker-prediction diagnostic\n")
     lines.append(
         f"Run: {pd.Timestamp.utcnow().isoformat()}  \n"
-        "Resolves the §6.4 contradiction (revision item C.1) by separating "
+        "Separates "
         "*ranker-predicted* engagement profiles from *observed* engagement "
         "counts.\n"
     )
@@ -301,32 +233,32 @@ def write_markdown(summary: dict[str, Any], n_low: int, n_high: int, path: Path)
         f"**Sample**: {n_low + n_high:,} Phase-4 seeds — {n_low:,} low-credibility "
         f"+ {n_high:,} high-credibility, drawn with `seed=1337` from `part_1.parquet`.  \n"
         "**Ranker**: `data/processed/phase3_full/ranker/` (MaskNet, 4 heads).  \n"
-        f"**Slow/fast partition (corrected)**: slow = `{', '.join(SLOW_HEADS)}`, "
-        f"fast = `{', '.join(FAST_HEADS)}`.\n"
+        f"**Reflective/reactive partition (corrected)**: reflective = `{', '.join(REFLECTIVE_HEADS)}`, "
+        f"reactive = `{', '.join(REACTIVE_HEADS)}`.\n"
     )
 
-    lines.append("## 1. §C.1 verdict\n")
+    lines.append("## 1. Verdict\n")
     branch_label = {
         "A_higher_for_low_cred_mechanism_consistent": (
             "**Branch A — predicted reactive/reflective is *higher* for low-cred "
             "than high-cred.** The ranker has learned the asymmetry from features "
             "beyond observed engagement counts; the architectural mechanism's "
             "suppression of low-cred is mechanistically consistent with the "
-            "claim. §6.4 can report this directly."
+            "claim."
         ),
         "B_similar_revisit_mechanism_explanation": (
             "**Branch B — predicted ratios are *similar* across classes.** The "
             "suppression mechanism is operating on something other than the ratio "
             "(probably base-rate engagement levels: ranker predicts lower overall "
             "engagement for low-cred, and the multiplicative gate punishes that). "
-            "§6.4 needs to be rewritten around the base-rate finding, not the "
+            "The explanation would then rest on the base-rate finding, not the "
             "ratio story."
         ),
         "C_lower_for_low_cred_diagnose_before_publishing": (
             "**Branch C — predicted reactive/reflective is *lower* for low-cred.** "
             "Surprising; the simulator's suppression of low-cred is happening for "
-            "reasons orthogonal to the reactive-to-reflective signature. **Do not "
-            "publish without diagnosing.**"
+            "reasons orthogonal to the reactive-to-reflective signature. **This "
+            "case requires further diagnosis.**"
         ),
         "indeterminate": "Indeterminate — manual review needed.",
     }[branch]
@@ -347,8 +279,8 @@ def write_markdown(summary: dict[str, Any], n_low: int, n_high: int, path: Path)
 
     lines.append("## 3. Predicted reactive/reflective ratio (the mechanism's input)\n")
     lines.append(
-        "Reactive/reflective = (P(retweet) + P(like)) / (P(reply) + P(deep)). "
-        "Higher = more reactive-leaning by the ranker's prediction. The ablated "
+        "Reactive/reflective = (P(retweet) + P(like)) / (P(reply) + P(quote)). "
+        "Higher = more reactive-leaning by the ranker's prediction. The multiplicative "
         "regime suppresses high-ratio content via the multiplicative gate.\n"
     )
     lines.append("| direction | label | mean | p50 | p10 | p90 | p99 |")
@@ -375,15 +307,10 @@ def write_markdown(summary: dict[str, Any], n_low: int, n_high: int, path: Path)
             lines.append(f"| `{col}` | {label} | {_stats_row(stats)} |")
     lines.append("")
 
-    lines.append("## 6. Observed per-tweet ratios — disambiguates the §6.4 column header\n")
+    lines.append("## 6. Observed per-tweet ratios\n")
     lines.append(
-        "The §6.4 table currently labels its ratio column "
-        "`reactive/reflective` but reports values that match "
-        "`legacy_reflective_over_reactive` "
-        "= `replyCount / (retweetCount + quoteCount + 1)` — the formula "
-        "`analysis/validation.py:observed_reactive_to_reflective` actually "
-        "uses, despite its name. The §6.4 rewrite should pick a single "
-        "convention and label it correctly.\n"
+        "The table reports the observed ratio in both directions, "
+        "`reactive/reflective` and `reflective/reactive`.\n"
     )
     lines.append("| ratio | label | mean | p50 | p10 | p90 | p99 |")
     lines.append("|-------|-------|------|-----|-----|-----|-----|")
@@ -392,25 +319,14 @@ def write_markdown(summary: dict[str, Any], n_low: int, n_high: int, path: Path)
             lines.append(f"| {ratio_name} | {label} | {_stats_row(stats)} |")
     lines.append("")
 
-    lines.append("## 7. Reading guide for the R2 §6.4 rewrite\n")
+    lines.append("## 7. Note\n")
     lines.append(
-        "1. The §6.4 column **header** says reactive/reflective; the **values** "
-        "come from a reflective/reactive formula. Pick one direction and "
-        "label it consistently.\n"
-        "2. The mechanism operates on **predicted** ratios (§3 above), not "
-        "observed counts (§6 above). The §6.4 narrative needs to make this "
-        "distinction explicit.\n"
-        "3. The §C.1 verdict above tells you what story §6.4 can claim. "
-        "Don't reuse the language `\"low-cred has the higher reactive-to-"
-        "reflective ratio\"` without verifying it against the predicted "
-        "table — that phrasing is what triggered the contradiction.\n"
+        "The mechanism operates on **predicted** ratios (Section 3 above), not "
+        "observed counts (Section 6 above).\n"
     )
 
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines), encoding="utf-8")
-
-
-# ---- main ---------------------------------------------------------------
 
 
 def run(config_path: Path, out_dir: Path, report_path: Path) -> None:
@@ -478,8 +394,7 @@ def run(config_path: Path, out_dir: Path, report_path: Path) -> None:
     write_markdown(summary, n_low=n_low, n_high=n_high, path=report_path)
     logger.info("wrote markdown report → %s", report_path)
 
-    # Surface the §C.1 verdict in the log.
-    logger.info("§C.1 verdict: %s", summary["c1_branch"]["branch"])
+    logger.info("verdict: %s", summary["c1_branch"]["branch"])
     logger.info(
         "  predicted reactive/reflective: low=%.4f, high=%.4f, delta=%+.4f",
         summary["c1_branch"]["low_mean_predicted_reactive_over_reflective"],
@@ -489,7 +404,7 @@ def run(config_path: Path, out_dir: Path, report_path: Path) -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser()
     p.add_argument(
         "--config",
         type=Path,
@@ -504,7 +419,7 @@ def main() -> None:
     p.add_argument(
         "--report",
         type=Path,
-        default=ROOT / "paper" / "phase4_ranker_diagnostic.md",
+        default=ROOT / "reports" / "phase4_ranker_diagnostic.md",
     )
     p.add_argument("--log-level", default="INFO")
     args = p.parse_args()

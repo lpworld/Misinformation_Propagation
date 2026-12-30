@@ -1,38 +1,3 @@
-"""Community Notes cross-match — descriptive predicted-profile analysis.
-
-The feasibility probe (2026-08-30) joined the public Community Notes corpus
-(3.0M notes on 2.03M posts; snapshot 2026-08-26) against USC parts 1-5 on
-full-precision tweet ids, yielding 851 in-corpus tweets with at least one
-note, 805 of them with a note classifying the tweet as misleading and 31
-with a misleading note rated CURRENTLY_RATED_HELPFUL. The matched set is
-saved in ``data/processed/phase5_extra/community_notes/matches.parquet``.
-
-This driver asks the descriptive question the paper's mechanism motivates:
-do note-flagged tweets carry the fast-substitution signature the
-reflective floor targets? For each matched tweet we compute, from the
-canonical Phase-3 ranker, the predicted reactive-to-reflective ratio, the
-substitutability share (fast-class contribution to the additive score),
-and the reflective-floor gate value. Because notes concentrate on viral
-original posts, the meaningful comparison is against engagement-matched
-controls: non-noted tweets from the same parts, matched on originality and
-log-decile of total observed engagement (10 controls per noted tweet,
-seed 1337). A pooled-corpus random baseline is reported alongside for
-orientation.
-
-Note-flagged tweets are an independent, crowd-sourced claim-level signal —
-none of the paper's models or labels were fit on them.
-
-Run (repo root)::
-
-    .venv\\Scripts\\python.exe -m analysis.run_community_notes_probe
-
-Outputs:
-
-* ``data/processed/phase5_extra/community_notes/metrics.json``
-* ``data/processed/phase5_extra/community_notes/noted_predictions.parquet``
-* ``paper/community_notes_report.md``
-"""
-
 from __future__ import annotations
 
 import json
@@ -54,12 +19,12 @@ ROOT = Path(__file__).resolve().parents[1]
 SEED = 1337
 N_BOOTSTRAP = 1000
 CONTROLS_PER_NOTED = 10
-FLOOR, FLOOR_SCALE = 1.0, 0.5
+THRESHOLD, THRESHOLD_SCALE = 1.0, 0.5
 
 CN_DIR = ROOT / "data" / "processed" / "phase5_extra" / "community_notes"
 MATCHES = CN_DIR / "matches.parquet"
 RANKER_DIR = ROOT / "data" / "processed" / "phase3_full" / "ranker"
-REPORT_MD = ROOT / "paper" / "community_notes_report.md"
+REPORT_MD = ROOT / "reports" / "community_notes_report.md"
 
 USC_COLS = [
     "id", "epoch", "rawContent", "link_urls",
@@ -69,28 +34,26 @@ USC_COLS = [
     "user_created_at", "is_reply", "is_quote", "is_original",
 ]
 
-SLOW = ("reply", "deep")
-FAST = ("retweet", "like")
+REFLECTIVE = ("reply", "quote")
+REACTIVE = ("retweet", "like")
 
 
 def _profile_metrics(probs: dict[str, np.ndarray]) -> pd.DataFrame:
-    """Predicted R/R ratio, substitutability share, floor gate per item."""
-    s_slow = sum(PUBLISHED_WEIGHTS[h] * probs[h] for h in SLOW)
-    s_fast = sum(PUBLISHED_WEIGHTS[h] * probs[h] for h in FAST)
-    s_add = s_slow + s_fast
-    pred_rr = (probs["retweet"] + probs["like"]) / (probs["reply"] + probs["deep"])
-    sub_share = s_fast / s_add
-    gate = 1.0 / (1.0 + np.exp(-(s_slow - FLOOR) / FLOOR_SCALE))
+    s_reflective = sum(PUBLISHED_WEIGHTS[h] * probs[h] for h in REFLECTIVE)
+    s_reactive = sum(PUBLISHED_WEIGHTS[h] * probs[h] for h in REACTIVE)
+    s_add = s_reflective + s_reactive
+    pred_rr = (probs["retweet"] + probs["like"]) / (probs["reply"] + probs["quote"])
+    sub_share = s_reactive / s_add
+    gate = 1.0 / (1.0 + np.exp(-(s_reflective - THRESHOLD) / THRESHOLD_SCALE))
     return pd.DataFrame({
         "pred_rr": pred_rr, "sub_share": sub_share, "gate": gate,
-        "s_slow": s_slow, "s_fast": s_fast, "s_additive": s_add,
+        "s_reflective": s_reflective, "s_reactive": s_reactive, "s_additive": s_add,
     })
 
 
 def _bootstrap_mean_diff(
     a: np.ndarray, b: np.ndarray, *, seed: int = SEED, n: int = N_BOOTSTRAP,
 ) -> tuple[float, float, float]:
-    """Point and 95% CI for mean(a) - mean(b), independent resampling."""
     rng = np.random.default_rng(seed)
     point = float(a.mean() - b.mean())
     boots = np.empty(n)
@@ -149,12 +112,10 @@ def run() -> dict[str, Any]:
         pool = df[~is_noted]
         noted_rows.append(noted_p)
 
-        # Engagement- and originality-matched controls, sampled per stratum.
         for (obin, orig), grp in noted_p.groupby(["eng_bin", "is_original"]):
             cands = pool[(pool["eng_bin"] == obin) & (pool["is_original"] == orig)]
             need = min(len(cands), CONTROLS_PER_NOTED * len(grp))
             if need == 0:
-                # fall back one engagement bin down
                 cands = pool[(pool["eng_bin"] == obin - 1) & (pool["is_original"] == orig)]
                 need = min(len(cands), CONTROLS_PER_NOTED * len(grp))
             if need > 0:
@@ -192,9 +153,9 @@ def run() -> dict[str, Any]:
             "seed": SEED,
             "notes_snapshot": "2026-08-26",
             "controls_per_noted": CONTROLS_PER_NOTED,
-            "matching": "is_original x floor(log10(total observed engagement + 1))",
+            "matching": "is_original x threshold(log10(total observed engagement + 1))",
             "ranker": "phase3_full (canonical)",
-            "floor": FLOOR, "floor_scale": FLOOR_SCALE,
+            "threshold": THRESHOLD, "threshold_scale": THRESHOLD_SCALE,
         },
         "vs_matched_controls": _compare("matched", noted_m, ctrl_m),
         "vs_corpus_baseline": _compare("baseline", noted_m, base_m),
@@ -208,7 +169,7 @@ def run() -> dict[str, Any]:
 
     CN_DIR.mkdir(parents=True, exist_ok=True)
     keep = ["id", "any_misleading", "any_crh_misleading", "n_notes", "total_eng",
-            "is_original", "pred_rr", "sub_share", "gate", "s_slow", "s_fast",
+            "is_original", "pred_rr", "sub_share", "gate", "s_reflective", "s_reactive",
             "s_additive"]
     noted_m[keep].to_parquet(CN_DIR / "noted_predictions.parquet", index=False)
     (CN_DIR / "metrics.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
@@ -225,10 +186,10 @@ def write_report(results: dict[str, Any]) -> None:
         f"{meta['matching']} ({meta['controls_per_noted']} per noted tweet) | "
         f"seed {meta['seed']}\n",
         "Note-flagged tweets are an independent crowd-sourced claim-level "
-        "signal. The question is whether they carry the fast-substitution "
-        "signature the reflective floor targets — computed from the canonical "
+        "signal. The question is whether they carry the reactive-substitution "
+        "signature the reflective threshold targets — computed from the canonical "
         "trained ranker's predictions, which never saw note data.\n",
-        "| comparison | n | pred R/R (noted vs ctrl) | sub share (noted vs ctrl) | floor gate (noted vs ctrl) |",
+        "| comparison | n | pred R/R (noted vs ctrl) | sub share (noted vs ctrl) | threshold gate (noted vs ctrl) |",
         "|---|---|---|---|---|",
     ]
 

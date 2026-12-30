@@ -1,19 +1,3 @@
-"""Phase 1 driver: load part_1, compute descriptive + cascade stats, label, report.
-
-Run::
-
-    uv run python -m analysis.run_phase1                # all 20 chunks
-    uv run python -m analysis.run_phase1 --max-chunks 2 # quick sanity run
-    uv run python -m analysis.run_phase1 --no-cache     # rebuild parquet cache
-
-Writes:
-    data/processed/part_1.parquet                       — cached parsed data
-    paper/phase1_report.md                              — human-readable summary
-
-The decision gate at the end of Phase 1 (the design specification) asks: is the data shape
-consistent with the design? This report is the answer.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -32,10 +16,8 @@ DEFAULT_PART_DIR = ROOT / "data" / "raw" / "usc-x-24" / "part_1"
 DEFAULT_CACHE = ROOT / "data" / "processed" / "part_1.parquet"
 DEFAULT_IFFY = ROOT / "data" / "labels" / "iffy_plus.csv"
 DEFAULT_MAINSTREAM = ROOT / "data" / "labels" / "mainstream_domains.txt"
-DEFAULT_REPORT = ROOT / "paper" / "phase1_report.md"
+DEFAULT_REPORT = ROOT / "reports" / "phase1_report.md"
 
-
-# ---- descriptive stats --------------------------------------------------
 
 def describe_tweet_types(df: pd.DataFrame) -> dict[str, float]:
     n = len(df)
@@ -94,8 +76,6 @@ def describe_conversation_sizes(df: pd.DataFrame) -> dict[str, float]:
 
 
 def describe_url_coverage(df: pd.DataFrame) -> dict[str, float]:
-    # link_urls round-trips through parquet as numpy arrays (not Python lists),
-    # so bool(arr) is ambiguous. Use len > 0 throughout.
     lengths = df["link_urls"].map(len)
     has_url = lengths > 0
     return {
@@ -104,8 +84,6 @@ def describe_url_coverage(df: pd.DataFrame) -> dict[str, float]:
         "mean_urls_per_tweet": float(lengths.mean()),
     }
 
-
-# ---- formatting helpers ------------------------------------------------
 
 def _fmt_dict(d: dict[str, float]) -> str:
     rows = []
@@ -124,8 +102,6 @@ def _fmt_df(df: pd.DataFrame) -> str:
     return df.to_string(float_format=lambda x: f"{x:,.3f}")
 
 
-# ---- main --------------------------------------------------------------
-
 def run(
     part_dir: Path,
     cache_path: Path | None,
@@ -138,28 +114,21 @@ def run(
     df = loader.load_part(part_dir, max_chunks=max_chunks, cache_path=cache_path)
     logger.info("loaded %s rows x %s cols", f"{len(df):,}", len(df.columns))
 
-    # Section 1: tweet types
     types = describe_tweet_types(df)
 
-    # Section 2: engagement
     eng = describe_engagement(df)
 
-    # Section 3: user features
     users = describe_users(df)
     user_flags = describe_user_flags(df)
 
-    # Section 4: conversation sizes
     convs = describe_conversation_sizes(df)
 
-    # Section 5: URL coverage
     urls = describe_url_coverage(df)
 
-    # Section 6: cascade stats
     logger.info("computing cascade stats on conversations with size >= 2")
     stats_df = cascades.all_cascade_stats(df, min_size=2)
     quality = cascades.reply_tree_quality(stats_df)
 
-    # Section 7: labeling
     logger.info("labeling against iffy+ and mainstream lists")
     labeled = labeling.add_labels(
         df,
@@ -167,11 +136,9 @@ def run(
         mainstream_path=mainstream_path,
     )
     coverage = labeling.coverage_summary(labeled)
-    # Coverage among URL-bearing tweets (more meaningful than overall)
     url_bearing = labeled[labeled["link_urls"].map(len) > 0]
     coverage_among_url = labeling.coverage_summary(url_bearing) if len(url_bearing) else {}
 
-    # Compose report (no leading indentation — substituted blocks are flush-left)
     report = (
 f"""# Phase 1 Report — USC X 2024, part_1
 
@@ -188,7 +155,7 @@ Total tweets: {len(df):,}
 {_fmt_dict(types)}
 ```
 
-Per the design specification the dataset note says "~70% replies, ~10% quotes, remainder
+The dataset note says "~70% replies, ~10% quotes, remainder
 originals." Compare above.
 
 ## 2. Engagement count distributions
@@ -229,7 +196,7 @@ Computed over conversations with >= 2 tweets.
 {_fmt_dict(quality)}
 ```
 
-Decision-gate question (the design specification Phase 1 checkpoint): are there enough
+Decision-gate question: are there enough
 reply trees with non-trivial structure (depth >= 2) for validation? The
 fraction `frac_depth_ge_2` directly answers this.
 
@@ -253,8 +220,6 @@ before scaling up.
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(report, encoding="utf-8")
     logger.info("wrote report to %s", report_path)
-    # Use sys.stdout.buffer to bypass Windows cp1252 stdout encoding,
-    # in case any data values contained non-ASCII chars.
     import sys
     sys.stdout.buffer.write(report.encode("utf-8"))
 
